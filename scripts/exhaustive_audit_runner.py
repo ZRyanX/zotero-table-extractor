@@ -36,7 +36,7 @@ if script_dir not in sys.path:
 import pdf_table_extractor as pte
 from table_validator import scan_pdf_table_declarations, validate_native_table_dataframe
 from excel_export import save_tables_to_excel, TABLE_LABEL_RE, format_table_label
-from common import is_metadata_table, is_supplementary
+from common import is_metadata_table, is_supplementary, is_valid_xlsx_filename
 from excel_export import make_safe_filename
 
 DB_PATH = get_audit_db_path("audit_inspection_8h.db")
@@ -135,7 +135,7 @@ def inspect_paper_tables(pdf_path: str) -> Dict[str, Any]:
     out_dir = os.path.join(OUTPUT_BASE_DIR, pdf_filename)
     
     # Check if we need to re-extract or if files already exist
-    xlsx_files = sorted(glob.glob(os.path.join(out_dir, "*.xlsx")))
+    xlsx_files = sorted(p for p in glob.glob(os.path.join(out_dir, "*.xlsx")) if is_valid_xlsx_filename(p))
     manifest_path = os.path.join(out_dir, "table_captions.txt")
     
     # If no output or incomplete, perform extraction
@@ -144,7 +144,7 @@ def inspect_paper_tables(pdf_path: str) -> Dict[str, Any]:
             results, logs = pte.extract_tables_from_pdf(pdf_path)
             dfs = [r["df"] for r in results]
             save_tables_to_excel(dfs, out_dir, single_file=False)
-            xlsx_files = sorted(glob.glob(os.path.join(out_dir, "*.xlsx")))
+            xlsx_files = sorted(p for p in glob.glob(os.path.join(out_dir, "*.xlsx")) if is_valid_xlsx_filename(p))
         except Exception as e:
             doc.close()
             return {

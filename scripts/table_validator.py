@@ -21,9 +21,11 @@ try:
         TABLE_LABEL_RE,
         format_table_label,
         canonicalize_table_label_key,
+        table_labels_equivalent,
         clean_text,
         clean_latex_and_ocr,
         is_table_low_quality,
+        is_font_garbled_dataframe,
         is_metadata_table,
         is_supplementary,
     )
@@ -33,9 +35,11 @@ except ImportError:
         TABLE_LABEL_RE,
         format_table_label,
         canonicalize_table_label_key,
+        table_labels_equivalent,
         clean_text,
         clean_latex_and_ocr,
         is_table_low_quality,
+        is_font_garbled_dataframe,
         is_metadata_table,
         is_supplementary,
     )
@@ -80,8 +84,10 @@ def scan_pdf_table_declarations(pdf_path: str) -> Dict[int, List[Dict[str, Any]]
                 continue
 
             # 目录页前置过滤：仅匹配独立成行的目录标题，严禁用无词边界子串 'contents' 误杀含 "element contents" 的正文页
+            # 覆盖硕博论文前部多页目录/插表清单（如 p5-p15），上限按 min(15, max(5, int(num_pages * 0.2))) 自适应放宽
             first_lines = text[:250]
-            if p_idx < 5 and re.search(
+            toc_page_limit = min(15, max(5, int(num_pages * 0.2)))
+            if p_idx < toc_page_limit and re.search(
                 r'^\s*(?:table\s+of\s+contents|contents|目\s*录|插表目录|插表清单|表格目录|表格清单|附表清单|list\s+of\s+tables)\s*$',
                 first_lines,
                 re.IGNORECASE | re.MULTILINE,
@@ -159,6 +165,15 @@ def scan_pdf_table_declarations(pdf_path: str) -> Dict[int, List[Dict[str, Any]]
                     # 排除目录和特殊谓语引导 (Table of contents, Table of figures, Table shows, etc.)
                     if re.match(r'^(?:of\s+contents|of\s+figures|of\s+tables|shows|lists|contains|presents)\b', title_part, re.IGNORECASE):
                         continue
+                    # 排除上一行明确以 "reported in / shown in / listed in / see" 结尾而折行的空标题表号引用，
+                    # 同时避免误杀双栏左栏末尾单词 "in" 紧邻右栏正规 "TABLE 8." 的情况
+                    if idx_l > 0 and not title_part and not raw_lbl.isupper():
+                        _prev_clean = re.sub(r'\s+', ' ', lines[idx_l - 1]).strip()
+                        if re.search(r'\b(?:see|(?:listed|shown|given|reported|summarized|presented)\s+in)$', _prev_clean, re.IGNORECASE):
+                            continue
+                    # 排除句首即完整叙事句的英文正文引用 (如 "These samples were collected from outcrops...")
+                    if re.match(r'^(?:These|This|Those|They|We|Our|It|However|Furthermore|Moreover)\b.*\b(?:were|was|are|is|have|had|can|could|may|showed|indicated|collected|analyzed)\b', title_part, re.IGNORECASE):
+                        continue
 
                     # 排除正文引用（如 "如表1所示"、"在表1中"、"由表1可知"），但保留仅以句号结尾或后接表注/单位的中文规范表标题
                     title_no_brackets = re.sub(r'（.*?）|\(.*?\)', '', title_part)
@@ -190,6 +205,19 @@ def scan_pdf_table_declarations(pdf_path: str) -> Dict[int, List[Dict[str, Any]]
                     if '）' in _tp_head and ('（' not in _tp_head or _tp_head.find('）') < _tp_head.find('（')):
                         continue
                     if any(title_part.endswith(p) for p in ['所示', '可以看出', '表明', '可知', '见表', '来自表', '列入表', 'shown in', 'listed in']):
+                        continue
+                    # 排除英文多句叙事正文误匹配与行尾介词连字符残片（如 "All samples were... . The data in-"）
+                    if re.search(r'\b(?:in|of|on|from|to|with|for|by|as)-$', title_part.strip(), re.IGNORECASE):
+                        continue
+                    if re.search(r'\.\s+[A-Z]', title_no_brackets):
+                        _en_before, _en_after = title_no_brackets.split('.', 1)
+                        _en_after_s = _en_after.strip()
+                        _is_note_tail = bool(re.match(r'^(?:Note|Notes|Source|Continued|Abbreviations|All\s+values|Data|Values|Units?|BDL|n\.d\.|\*)', _en_after_s, re.IGNORECASE))
+                        _has_prose_verb = bool(re.search(r'\b(?:were|was|are|is|has|have|had|can|could|may|might|will|shall|showed|indicated|discussed|described|illustrated|summarized|presented)\b', _en_before, re.IGNORECASE))
+                        _starts_prose = bool(re.match(r'^(?:These|This|We|Our|They|It|However|Furthermore|Moreover|In\s+(?:this|addition)|As\s+(?:shown|seen|noted))\b', _en_after_s))
+                        if (not _is_note_tail) and (_has_prose_verb or _starts_prose):
+                            continue
+                    if re.match(r'^(?:are|is|was|were|can|may|show|shows|shown|listed|summarized|presented|described|reported|discussed)\b', title_part.strip(), re.IGNORECASE):
                         continue
 
                     if title_part.endswith('。'):
@@ -257,7 +285,10 @@ def _validate_native_table_dataframe_raw(df: pd.DataFrame, page_idx: int) -> Tup
     if df.shape[0] < 1 or df.shape[1] < 1:
         return False, f"表格尺寸异常 ({df.shape[0]}行 × {df.shape[1]}列)，无法构成有效数据矩阵"
 
-    # 2. 检查是否为低质量损坏表（已整合通用低质量过滤器）
+    # 2. 检查是否为字体编码损坏/ASCII 偏移乱码或低质量损坏表
+    if is_font_garbled_dataframe(df):
+        return False, "检测到原生字体编码损坏或 ASCII 偏移乱码"
+
     if is_table_low_quality(df):
         return False, "触发通用低质量/坏损表规则 (正文污染、列切分断裂或严重稀疏)"
 
@@ -311,7 +342,7 @@ def validate_native_table_dataframe(df: pd.DataFrame, page_idx: int) -> Tuple[bo
     返回 (is_valid, failure_reason)
     """
     ok, reason = _validate_native_table_dataframe_raw(df, page_idx)
-    if ok or df is None or df.empty:
+    if ok or df is None or df.empty or is_font_garbled_dataframe(df):
         return ok, reason
 
     try:
@@ -378,7 +409,7 @@ def validate_native_extraction_pipeline(
         p_idx = r.get('page_idx', df.attrs.get('page_idx', 0) if df is not None else 0)
         
         ok, reason = _validate_native_table_dataframe_raw(df, p_idx)
-        if not ok and df is not None and not df.empty:
+        if not ok and df is not None and not df.empty and not is_font_garbled_dataframe(df):
             try:
                 try:
                     from .table_postprocess import postprocess_dataframe
@@ -460,7 +491,7 @@ def validate_native_extraction_pipeline(
                     r_lbl = (df.attrs.get('label') if df is not None and hasattr(df, 'attrs') else None) or r.get('label')
                     r_fmt = format_table_label(r_lbl) if r_lbl else ""
                     # 如果已有标签且属于其他已被声明的表号，严禁覆盖抢夺！
-                    if r_fmt and r_fmt in all_declared_labels and r_fmt != lbl:
+                    if r_fmt and (r_fmt in all_declared_labels or canonicalize_table_label_key(r_fmt) in declared_canon_keys) and not table_labels_equivalent(r_fmt, lbl):
                         continue
 
                     # 检查标题相似度或直接未分配明确表号
@@ -468,7 +499,7 @@ def validate_native_extraction_pipeline(
                     title_match = bool(decl_title and r_title and (decl_title in r_title or r_title in decl_title))
 
                     # 若该页只有一个候选表或标题匹配或未命名，进行安全绑定
-                    if not r_fmt or title_match or r_fmt not in all_declared_labels:
+                    if not r_fmt or title_match or table_labels_equivalent(r_fmt, lbl) or (r_fmt not in all_declared_labels and canonicalize_table_label_key(r_fmt) not in declared_canon_keys):
                         if df is not None and hasattr(df, 'attrs'):
                             df.attrs['label'] = lbl
                             if decl_title and not df.attrs.get('table_title'):
@@ -522,13 +553,23 @@ def validate_native_extraction_pipeline(
     return valid_native_results, pages_requiring_ocr, validation_logs
 
 
+_FULLWIDTH_NUM_TRANS = str.maketrans({
+    '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
+    '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
+    '．': '.', '－': '-', '−': '-', '﹣': '-', '＋': '+', '，': ',',
+})
+
+
 def _extract_numeric_tokens(text_or_cell: Any) -> List[str]:
-    """从文本或单元格值中提取规范化的数字字符串列表（支持小数、科学计数法、去除千分位逗号、数字区间平展）。"""
+    """从文本或单元格值中提取规范化的数字字符串列表（支持全角数字、空格裂分小数、科学计数法、去除千分位逗号、数字区间平展）。"""
     if text_or_cell is None:
         return []
     s = str(text_or_cell).strip()
     if not s or s.lower() in ('nan', 'none', '-', '—', '–', '/'):
         return []
+    s = s.translate(_FULLWIDTH_NUM_TRANS)
+    # 合并 PDF/OCR 中被空格裂分的小数点（如 "0. 8908" / "10 . 4" -> "0.8908" / "10.4"）
+    s = re.sub(r'(?<=\d)\s*\.\s*(?=\d)', '.', s)
     # 去除千分位逗号，如 1,234.56 -> 1234.56 (使用零宽断言避免重叠匹配跳过)
     s_clean = re.sub(r'(?<=\d),(?=\d)', '', s)
     # 将数字之间的区间连字符 (10-20, 10–20, 10~20, 10至20) 平展为空格分隔的独立数值
@@ -726,10 +767,31 @@ def verify_table_numeric_integrity(
             except Exception:
                 pass
 
-    # 2. 局部损坏矢量字库与私有编码安全旁路 (Private-use / Replacement characters)
-    corrupted_chars = re.findall(r'[\uf000-\uf8ff\ufffd]', pdf_text)
+    _ext_name = str(df.attrs.get('extractor', '') or '').lower() if hasattr(df, 'attrs') else ''
+    _is_text_layer_ext = _ext_name in (
+        'find_tables', 'pdfplumber', 'camelot', 'camelot_lattice', 'camelot_stream',
+        'pymupdf4llm', 'text_alignment', 'pdf_inspector', 'pdf_inspector_structure', 'gmft',
+    )
+    if _is_text_layer_ext and is_font_garbled_dataframe(df):
+        return False, {
+            "is_valid": False,
+            "status": "failed",
+            "font_corrupted": True,
+            "reason": "text_layer_font_garbled",
+            "match_ratio": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "matched_count": 0,
+            "total_df_count": 0,
+            "pdf_num_count": 0,
+        }
+
+    # 2. 局部损坏矢量字库与私有编码/控制字符安全旁路 (Private-use / Replacement / C0 control characters)
+    _pua_repl_chars = re.findall(r'[\uf000-\uf8ff\ufffd]', pdf_text)
+    _c0_ctrl_chars = re.findall(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', pdf_text)
+    corrupted_chars = _pua_repl_chars if _pua_repl_chars else (_c0_ctrl_chars if len(_c0_ctrl_chars) >= 2 else [])
     if corrupted_chars:
-        print(f"[Validator] 检测到 PDF 矢量文本层包含私有区/坏损字符 (共 {len(corrupted_chars)} 个，如 U+{ord(corrupted_chars[0]):04X})，矢量字体映射损坏。启动视觉保真信任旁路，跳过数值拒绝。")
+        print(f"[Validator] 检测到 PDF 矢量文本层包含私有区/控制字符坏损编码 (共 {len(corrupted_chars)} 个，如 U+{ord(corrupted_chars[0]):04X})，矢量字体映射损坏。启动视觉保真信任旁路，跳过数值拒绝。")
         return True, {
             "is_valid": True,
             "status": "passed",

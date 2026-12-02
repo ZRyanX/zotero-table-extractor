@@ -18,9 +18,9 @@ import numpy as np
 import pandas as pd
 
 try:
-    from .common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_markdown_separator, df_map, is_supplementary
+    from .common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_markdown_separator, df_map, is_supplementary, canonicalize_table_label_key, table_labels_equivalent, is_table_low_quality, is_metadata_table
 except ImportError:
-    from common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_markdown_separator, df_map, is_supplementary
+    from common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_markdown_separator, df_map, is_supplementary, canonicalize_table_label_key, table_labels_equivalent, is_table_low_quality, is_metadata_table
 
 
 def clean_text(val):
@@ -430,7 +430,7 @@ def parse_academic_runs(text: str) -> List[Tuple[str, Optional[str]]]:
             pre_match = re.search(r'([a-zA-Z0-9]+)$', prefix)
             if pre_match:
                 pre_word = pre_match.group(1)
-                if re.match(r'^[a-z]{3,}$', pre_word):
+                if re.match(r'^(?:[a-z]{3,}|[A-Z][a-z]{2,}|nan|none|null)$', pre_word):
                     continue
 
         if start > last_idx:
@@ -593,12 +593,27 @@ def separate_table_footnotes(df: pd.DataFrame) -> pd.DataFrame:
     return working_df
 
 
+def _normalize_squeezed_cell_text(s: str) -> str:
+    """规范化全角数字/符号及空格裂分小数点/中圆点小数，便于安全拆分多值挤压单元格。"""
+    t = str(s).translate(str.maketrans({
+        '０': '0', '１': '1', '２': '2', '３': '3', '４': '4',
+        '５': '5', '６': '6', '７': '7', '８': '8', '９': '9',
+        '．': '.', '－': '-', '−': '-', '﹣': '-', '＋': '+', '，': ',',
+        '～': '~',
+    }))
+    t = re.sub(r'(?<=\d)\s*\.\s*(?=\d)', '.', t)
+    t = re.sub(r'(?<=\d)[∙·•・](?=\d)', '.', t)
+    t = re.sub(r'(?<=\d)\s*([~–—±])\s*(?=[-+]?\d)', r'\1', t)
+    t = re.sub(r'(?<=\d)\s+-\s+(?=[-+]?\d)', '-', t)
+    return t
+
+
 def expand_squeezed_columns(df):
 
     """
     检测并拆分因 PDF 提取器列边界合并而挤入单个单元格的空格分隔数值/元素列。
     例如：表头为 'Tb Dy Ho Er Tm Yb Lu Y ΣREE ΣREE+Y'，单元格数据为 '0.03 0.17 0.06 0.14 0.03 0.13 0.03 2.47 1.16 3.64'。
-    本函数自动识别列内空格分隔值的众数模长 K (K >= 2)，并将该列拆分为 K 个独立列。
+    支持全角数值、空格裂分小数与区间值 (-10.4~-0.2) 安全拆分。
     """
     if df is None or df.empty or df.shape[1] == 0:
         return df
@@ -608,7 +623,19 @@ def expand_squeezed_columns(df):
     col_entries = []
 
     def is_pure_number_token(t: str) -> bool:
-        return bool(re.match(r'^[<>]?[-+]?\d+(?:\.\d+)?(?:[%‰]|×10[-+]?\d+)?$', t.strip()))
+        ts = t.strip()
+        if re.match(r'^[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:[%‰]|×10[-+]?\d+)?$', ts):
+            return True
+        if re.match(r'^[<>≤≥]?\s*[-+]?\d+(?:\.\d+)?(?:\s*[~–\-—±/至]\s*[-+]?\d+(?:\.\d+)?)+[%‰]?$', ts):
+            return True
+        return False
+
+    def is_squeezed_row_tokens(parts: list) -> bool:
+        if len(parts) < 2:
+            return False
+        num_cnt = sum(1 for p in parts if is_pure_number_token(p))
+        placeholder_cnt = sum(1 for p in parts if p.strip().lower() in ('无', 'nd', 'n.d.', 'bdl', '-', '—', '–', '/'))
+        return num_cnt >= 2 and (num_cnt + placeholder_cnt) == len(parts)
 
     for col_idx in range(df.shape[1]):
         col_name = str(df.columns[col_idx])
@@ -619,14 +646,14 @@ def expand_squeezed_columns(df):
             col_entries.append((col_name, col_series))
             continue
 
-        # 仅统计纯数值/测量数据 token 的空格分隔计数（排除中文字符串、代码、公式段落）
+        # 仅统计纯数值/区间测量数据 token 的空格分隔计数（排除中文长句、代码、公式段落）
         numeric_token_counts = []
         for v in non_empty:
-            parts = str(v).split()
-            if len(parts) >= 2 and all(is_pure_number_token(p) for p in parts):
+            parts = _normalize_squeezed_cell_text(v).split()
+            if is_squeezed_row_tokens(parts):
                 numeric_token_counts.append(len(parts))
 
-        # 当列内 >= 50% 且至少 3 行非空数据包含 >= 2 个纯数值的挤压值时才触发拆分
+        # 当列内 >= 50% 且至少 3 行非空数据包含 >= 2 个纯数值/区间挤压值时才触发拆分
         if numeric_token_counts and len(non_empty) >= 4:
             cnt = Counter(numeric_token_counts)
             modal_k, modal_freq = cnt.most_common(1)[0]
@@ -634,9 +661,10 @@ def expand_squeezed_columns(df):
         else:
             should_split = False
 
-        # 当列内 >= 30% 的非空数据行为包含 >= 2 个数值的挤压值时触发拆分
+        # 当列内 >= 50% 的非空数据行为包含 >= 2 个数值的挤压值时触发拆分
         if should_split:
-            h_tokens = [t for t in col_name.split() if not t.startswith('_') and not t.startswith('Unnamed')]
+            h_norm = _normalize_squeezed_cell_text(col_name)
+            h_tokens = [t for t in h_norm.split() if not t.startswith('_') and not t.startswith('Unnamed')]
             if len(h_tokens) == modal_k:
                 sub_names = h_tokens
             else:
@@ -649,7 +677,7 @@ def expand_squeezed_columns(df):
                 if v is None or str(v).strip().lower() in ['nan', 'none', '']:
                     split_rows.append([''] * modal_k)
                 else:
-                    parts = str(v).split()
+                    parts = _normalize_squeezed_cell_text(v).split()
                     if len(parts) == modal_k:
                         split_rows.append(parts)
                     elif len(parts) < modal_k:
@@ -817,31 +845,51 @@ def populate_section_categories(df):
     """
     if df.empty or len(df.columns) < 2:
         return df
-        
+    if is_table_low_quality(df) or is_metadata_table(df):
+        return df
+
     first_col = df.columns[0]
-    cat_keywords = ['sample', 'group', 'zone', 'unit', 'phase', 'formation', 'member', 'type', 'deposit', '区段', '样品', '分组']
-    
+    col0_texts = [str(v).strip() for v in df[first_col].tolist() if pd.notna(v) and str(v).strip()]
+    if len(df.columns) == 2 and len(col0_texts) >= 4:
+        wrap_prose_cnt = sum(
+            1 for t in col0_texts
+            if t.endswith('-') or bool(re.match(r'^[a-z][a-z\s,;(\-]{10,}', t)) or '。' in t
+        )
+        if wrap_prose_cnt / len(col0_texts) >= 0.25:
+            return df
+
+    cat_prefix_re = re.compile(
+        r'^(?:sample|group|zone|unit|phase|formation|member|type|deposit)\b|^[\s]*(?:区段|样品|分组)',
+        re.IGNORECASE,
+    )
+
     has_cat_rows = False
     curr_cat = None
     sample_col_vals = []
-    
+
     for idx, row in df.iterrows():
         c0_str = str(row[first_col]).strip() if pd.notna(row[first_col]) else ''
         other_cells = [str(x).strip() for x in row.iloc[1:] if pd.notna(x) and str(x).strip()]
-        
-        is_cat_row = False
+
         if c0_str:
-            c0_lower = c0_str.lower()
-            if any(c0_lower.startswith(kw) for kw in cat_keywords) and len(other_cells) <= (len(row) - 1) * 0.3:
-                is_cat_row = True
+            is_short_label = (
+                len(c0_str) <= 35
+                and len(c0_str.split()) <= 5
+                and not c0_str.rstrip().endswith(('.', '。', '；', '-', '!', '?'))
+            )
+            if (
+                is_short_label
+                and cat_prefix_re.match(c0_str)
+                and len(other_cells) <= (len(row) - 1) * 0.3
+            ):
                 curr_cat = c0_str
                 has_cat_rows = True
-                
+
         sample_col_vals.append(curr_cat)
-        
+
     if has_cat_rows and 'Sample / Ore Type' not in df.columns:
         df.insert(1, 'Sample / Ore Type', sample_col_vals)
-        
+
     return df
 
 def strip_embedded_duplicate_headers(df: pd.DataFrame) -> pd.DataFrame:
@@ -1026,6 +1074,31 @@ def should_promote_first_row(df: pd.DataFrame) -> bool:
     if has_header_kw:
         return True
 
+    # 支持多词复合表头（如 "Deposit Name", "Deposit Type", "Principal Host Rocks" 等全文本汇总表）
+    non_empty_fr = [c for c in first_row if c]
+    if (
+        len(df) >= 2
+        and len(non_empty_fr) >= max(2, int(len(first_row) * 0.6))
+        and not any(_is_num(c) for c in non_empty_fr)
+        and max((len(c) for c in non_empty_fr), default=0) <= 45
+        and "。" not in " ".join(non_empty_fr)
+    ):
+        extended_hdr_tokens = _HEADER_KEYWORDS | {
+            "deposit", "rock", "rocks", "host", "age", "stage", "commodity",
+            "feature", "characteristic", "composition", "condition",
+            "时代", "年龄", "阶段", "特征", "备注", "说明", "单位", "来源", "矿石",
+            "要素", "分类", "内容", "模型", "名称", "指标", "项目", "地区", "矿区", "方式", "条件", "范围",
+        }
+        tok_hits = 0
+        for cell_s in non_empty_fr:
+            words = [w for w in re.split(r"[\s/_(),;:]+", cell_s.lower()) if w]
+            if any(w in extended_hdr_tokens for w in words) or any(
+                not kw.isascii() and kw in cell_s for kw in extended_hdr_tokens
+            ):
+                tok_hits += 1
+        if tok_hits >= 1 and (len(non_empty_fr) <= 3 or len(set(non_empty_fr)) <= 3 or tok_hits >= 2):
+            return True
+
     return False
 
 
@@ -1077,8 +1150,62 @@ def _clean_vlm_dataframe(df: pd.DataFrame, original_attrs: dict, preserve_script
     # 3. 剥离跨页拼接中可能残留的印刷重复表头行
     df = strip_embedded_duplicate_headers(df)
 
-    # 4. 去除完全空白行与列
+    # 3b. 安全拆分确定无疑的多值纯数值/区间挤压列（如 D5KIBZYQ 全角挤压数、3TEXE9KX），并规范化小数点空格
+    df = expand_squeezed_columns(df)
+
+    # 4. 去除完全空白行与列（含空字符串 "" 及 MultiIndex Unnamed 占位间隔列）
     df = df.dropna(how='all', axis=0).dropna(how='all', axis=1)
+    _vlm_cols_to_drop = []
+    for _c_idx, _c_name in enumerate(df.columns):
+        _cs = str(_c_name).strip().lower()
+        _is_ph = (
+            _cs in ('', 'nan', 'none', 'null', 'unnamed')
+            or _cs.isdigit()
+            or bool(re.match(r'^(?:unnamed(?:[\s_:]*\d+)?|col(?:umn)?(?:[\s_:]*\d+)?)$', _cs))
+            or bool(re.match(r"^\(\s*(?:['\"]?(?:unnamed(?:[\s_:]*\d+)?(?:_level_\d+)?|nan|none|null)['\"]?\s*,?\s*)+\)$", _cs))
+        )
+        if _is_ph:
+            _col_vals = [str(x).strip() for x in df.iloc[:, _c_idx] if pd.notnull(x) and str(x).strip().strip('\xa0\u3000') not in ('', 'nan', 'none', 'null')]
+            if len(_col_vals) == 0 and (len(df.columns) - len(_vlm_cols_to_drop) > 1):
+                _vlm_cols_to_drop.append(_c_idx)
+    if _vlm_cols_to_drop:
+        _keep_idx = [i for i in range(len(df.columns)) if i not in _vlm_cols_to_drop]
+        df = df.iloc[:, _keep_idx]
+
+    # 4a. 展开字符串化的 MultiIndex 元组列名（如 "('Tm(℃)', '范围')" -> "Tm(℃) > 范围"）
+    _flat_vlm_cols = []
+    for _ci, _cn in enumerate(df.columns):
+        _s_cn = str(_cn).strip()
+        _m_tup = re.match(r"^\(\s*['\"](.+?)['\"]\s*,\s*['\"](.+?)['\"]\s*\)$", _s_cn)
+        if isinstance(_cn, tuple):
+            _parts = [str(p).strip() for p in _cn if str(p).strip() and not re.match(r'^unnamed(?:[\s_:]*(?:\d+|level_\d+))*$', str(p).strip(), re.I)]
+            _dedup = []
+            for _p in _parts:
+                if not _dedup or _p != _dedup[-1]:
+                    _dedup.append(_p)
+            _flat_vlm_cols.append(' > '.join(_dedup) if _dedup else f"Col_{_ci+1}")
+        elif _m_tup:
+            _parts = [p.strip() for p in _m_tup.groups() if p.strip() and not re.match(r'^unnamed(?:[\s_:]*(?:\d+|level_\d+))*$', p.strip(), re.I)]
+            _dedup = []
+            for _p in _parts:
+                if not _dedup or _p != _dedup[-1]:
+                    _dedup.append(_p)
+            _flat_vlm_cols.append(' > '.join(_dedup) if _dedup else f"Col_{_ci+1}")
+        else:
+            _flat_vlm_cols.append(_cn)
+    if len(set(str(x) for x in _flat_vlm_cols)) < len(_flat_vlm_cols):
+        _seen_fvc = {}
+        _uniq_fvc = []
+        for _fc in _flat_vlm_cols:
+            _sfc = str(_fc)
+            if _sfc not in _seen_fvc:
+                _seen_fvc[_sfc] = 1
+                _uniq_fvc.append(_fc)
+            else:
+                _seen_fvc[_sfc] += 1
+                _uniq_fvc.append(f"{_sfc}_{_seen_fvc[_sfc]}")
+        _flat_vlm_cols = _uniq_fvc
+    df.columns = _flat_vlm_cols
 
     # 4b. olmOCR 2 学术尾注与注释分离
     df = separate_table_footnotes(df)
@@ -1262,7 +1389,11 @@ def smart_flatten_headers(
 def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
     """启发式探测并重塑表头，消除正文污染与多层子表头粘连。"""
     first_col_str = str(df.columns[0]).strip()
-    unnamed_count = sum(1 for c in df.columns if str(c).startswith('Unnamed:') or str(c) in ('nan', 'None', '', '_1', '_2', '_3') or str(c).isdigit())
+    _placeholder_col_re = re.compile(r'^(?:unnamed(?:\s*[:_]\s*\d+)?|col(?:umn)?[_\s]*\d+|nan|none|_\d+)$', re.IGNORECASE)
+    unnamed_count = sum(
+        1 for c in df.columns
+        if str(c).strip() == '' or str(c).strip().isdigit() or _placeholder_col_re.match(str(c).strip())
+    )
     
     # 严禁将正常的 "Mineral" / "Geol. stage" 首列误判为期刊运行页眉
     first_col_lower = first_col_str.lower()
@@ -1272,7 +1403,10 @@ def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
         any(kw in first_col_lower for kw in ['journal', 'reviews', 'vol.', 'pp.', 'page ', 'et al', 'sciencedirect', 'springer']) or
         (('geol' in first_col_lower or 'mineral' in first_col_lower) and ('/' in first_col_lower or bool(re.search(r'\b(?:19|20)\d{2}\b', first_col_lower))))
     )
-    is_default_cols = all(isinstance(c, int) or (isinstance(c, str) and (c.isdigit() or c.startswith('Col') or c.startswith('Unnamed'))) for c in df.columns)
+    is_default_cols = all(
+        isinstance(c, int) or _placeholder_col_re.match(str(c).strip()) or str(c).strip().isdigit() or str(c).strip() == ''
+        for c in df.columns
+    )
     is_corrupted_header = is_running_header or (unnamed_count >= max(2, len(df.columns) * 0.4)) or is_default_cols
 
     scientific_kws = [
@@ -1301,6 +1435,22 @@ def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
                     return True
         return False
 
+    # 检查单列角落占位首列名（如 MultiIndex HTML 转换后常见的 ['Unnamed: 0', 'SiO2', 'Al2O3', ...] 且首行 1..N 列为空）
+    if not is_corrupted_header and len(df) >= 2 and df.shape[1] >= 2 and _placeholder_col_re.match(first_col_str):
+        _rest_real = all(not _placeholder_col_re.match(str(c).strip()) and str(c).strip() != '' for c in df.columns[1:])
+        if _rest_real:
+            _r0_c0 = str(df.iat[0, 0]).strip()
+            _r0_rest_empty = all(
+                pd.isna(df.iat[0, _ci]) or str(df.iat[0, _ci]).strip().lower() in ('', 'nan', 'none', 'null')
+                for _ci in range(1, df.shape[1])
+            )
+            if _r0_c0 and _r0_c0.lower() not in ('nan', 'none', 'null') and _r0_rest_empty and len(_r0_c0) <= 30:
+                _new_c = list(df.columns)
+                _new_c[0] = _r0_c0
+                df = df.iloc[1:].reset_index(drop=True)
+                df.columns = _new_c
+                first_col_str = str(df.columns[0]).strip()
+
     # 检查第一列列名是否为纯浮点数值/纯数据误当表头（如 33.42, 0.025）
     is_numeric_col_name = bool(re.match(r'^-?\d+(?:\.\d+)?$', first_col_str))
     if is_numeric_col_name and not is_corrupted_header:
@@ -1313,9 +1463,17 @@ def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
         # 扫描前 80 行寻找真实科学数据表头起始行，彻底剔除上方误卷入的正文段落
         for idx in range(min(80, len(df))):
             row_cells = [str(val).strip() for val in df.iloc[idx]]
-            row_str = ' '.join(row_cells).lower()
-            non_num_cells = sum(1 for c in row_cells if len(c) > 0 and not c.replace('.', '').replace('-', '').replace(',', '').replace('%', '').replace('+', '').isdigit())
-            # 排除纯页眉行和纯正文陈述句行
+            valid_cells = [c for c in row_cells if c and c.lower() not in ('nan', 'none', 'null', '-', '—', '')]
+            if not valid_cells:
+                continue
+            row_str = ' '.join(valid_cells).lower()
+            non_num_cells = sum(
+                1 for c in valid_cells
+                if not c.replace('.', '').replace('-', '').replace(',', '').replace('%', '').replace('+', '').isdigit()
+            )
+            # 排除纯页眉行、正文陈述句行以及被换行符打包成多行数据块的未切分行
+            if max((c.count('\n') for c in valid_cells), default=0) >= 3:
+                continue
             if any(kw in row_str for kw in ['reviews', 'sciencedirect', 'vol.', 'pp.', 'page ']):
                 continue
             if '。' in row_str or '以期建立' in row_str or '进而研究' in row_str:
@@ -1323,7 +1481,7 @@ def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
             if _matches_scientific_header(row_cells, row_str):
                 best_header_idx = idx
                 break
-            if idx < 5 and non_num_cells >= len(row_cells) * 0.4:
+            if idx < 5 and len(valid_cells) >= max(2, int(len(row_cells) * 0.4)) and non_num_cells >= len(valid_cells) * 0.4:
                 best_header_idx = idx
                 break
 
@@ -1333,16 +1491,46 @@ def _detect_and_promote_header(df: pd.DataFrame) -> pd.DataFrame:
             # 检查是否有第二层或更多层子表头/单位行 (最高支持 3 层)
             header_layers = [new_headers]
             for extra_offset in range(1, 3):
-                if best_header_idx + extra_offset < len(df):
-                    sub_cells = [str(val).strip() for val in df.iloc[best_header_idx + extra_offset]]
-                    sub_non_num = sum(1 for c in sub_cells if len(c) > 0 and not c.replace('.', '').replace('-', '').replace(',', '').replace('%', '').replace('+', '').replace('~', '').isdigit())
-                    max_sub_len = max((len(c) for c in sub_cells), default=0)
-                    is_all_units = all(re.match(r'^\(.*\)$', c) or c in ('%', 'wt%', 'wt.%', 'ppm', 'ppb', 'g/t', 'MPa', '°C', '‰') for c in sub_cells if c)
-                    if (sub_non_num >= len(sub_cells) * 0.4 and max_sub_len <= 30) or is_all_units:
-                        header_layers.append(sub_cells)
-                        header_consumed += 1
-                    else:
-                        break
+                sub_pos = best_header_idx + extra_offset
+                # 至少保留 1 行数据，绝不把全表最后一行也吞并成表头
+                if sub_pos + 1 >= len(df):
+                    break
+                sub_cells = [str(val).strip() for val in df.iloc[sub_pos]]
+                sub_non_empty = [c for c in sub_cells if c and c.lower() != 'nan']
+                if not sub_non_empty:
+                    break
+                sub_non_num = sum(1 for c in sub_non_empty if not c.replace('.', '').replace('-', '').replace(',', '').replace('%', '').replace('+', '').replace('~', '').isdigit())
+                max_sub_len = max((len(c) for c in sub_non_empty), default=0)
+                is_all_units = all(
+                    re.match(r'^\(.*\)$', c) or c in ('%', 'wt%', 'wt.%', 'ppm', 'ppb', 'g/t', 'MPa', '°C', '‰')
+                    for c in sub_non_empty
+                )
+                prev_layer = header_layers[-1]
+                has_span_gaps = (
+                    any(not c or c.lower() == 'nan' for c in prev_layer)
+                    or len(sub_non_empty) < len(prev_layer) * 0.85
+                    or any(prev_layer[i] == prev_layer[i + 1] and prev_layer[i] for i in range(len(prev_layer) - 1))
+                )
+                sub_header_tok_re = re.compile(
+                    r'^(?:mean|avg|min|max|sd|std|se|2σ|1σ|rsd|n|core|rim|wt%|ppm|ppb|unit|δ\d+[a-z]+|[a-z]{1,2}2?o\d*)$',
+                    re.IGNORECASE,
+                )
+                has_sub_kw = sum(1 for c in sub_non_empty if sub_header_tok_re.match(c)) >= max(2, int(len(sub_non_empty) * 0.4))
+                # 下一行显著更偏数值时，说明当前行仍属字段子表头而非首行数据
+                next_cells = [str(val).strip() for val in df.iloc[sub_pos + 1] if str(val).strip() not in ('', 'nan')]
+                next_num_cnt = sum(1 for c in next_cells if is_pure_data_value(c))
+                sub_num_cnt = sum(1 for c in sub_non_empty if is_pure_data_value(c))
+                next_much_more_numeric = bool(next_cells) and (next_num_cnt / len(next_cells)) >= 0.5 and (sub_num_cnt / len(sub_non_empty)) < 0.25
+
+                if is_all_units or (
+                    sub_non_num >= len(sub_cells) * 0.4
+                    and max_sub_len <= 30
+                    and (has_span_gaps or has_sub_kw or next_much_more_numeric)
+                ):
+                    header_layers.append(sub_cells)
+                    header_consumed += 1
+                else:
+                    break
             if len(header_layers) > 1:
                 new_headers = smart_flatten_headers(header_layers)
 
@@ -1359,25 +1547,73 @@ def _filter_noise_and_placeholders(df: pd.DataFrame) -> pd.DataFrame:
     df = df.loc[:, ~df.columns.astype(str).str.lower().str.endswith('_nan')]
     df = df.loc[:, ~df.columns.astype(str).str.lower().str.endswith('_none')]
     
-    # Drop any 'Unnamed', 'nan', integer, or placeholder column that has no real data
+    # Drop any 'Unnamed', 'nan', integer, MultiIndex tuple-Unnamed, or placeholder column that has no real data
     cols_to_drop = []
     # 确保在处理前使用 object 类型，防止写入文本时触发 float64 类型异常
     df = df.astype(object)
     for c_idx, col in enumerate(df.columns):
         col_str = str(col).strip().lower()
+        is_tuple_unnamed = (
+            (isinstance(col, tuple) and all(
+                str(p).strip().lower() in ['', 'nan', 'none', 'null']
+                or bool(re.match(r'^unnamed(?:[\s_:]*(?:\d+|level_\d+))*$', str(p).strip().lower()))
+                for p in col
+            ))
+            or bool(re.match(r"^\(\s*(?:['\"]?(?:unnamed(?:[\s_:]*\d+)?(?:_level_\d+)?|nan|none|null)['\"]?\s*,?\s*)+\)$", col_str))
+        )
         is_placeholder_col = (
             col_str in ['', 'nan', 'none', 'null', 'unnamed'] or
             col_str.isdigit() or
+            is_tuple_unnamed or
             bool(re.match(r'^(?:unnamed(?:[\s_:]*\d+)?|col(?:umn)?(?:[\s_:]*\d+)?)$', col_str))
         )
-        if is_placeholder_col:
-            valid_vals = [str(x).strip() for x in df[col] if pd.notnull(x) and str(x).strip() not in ['', 'nan', 'none', 'null']]
-            # 严格保障数据完整性：仅当占位列完全不含任何有效数据 (len(valid_vals) == 0) 时才安全移除；
-            # 绝不把低密度测量列误判为冗余，更不能将其合并到相邻列
-            if len(valid_vals) == 0 and (len(df.columns) - len(cols_to_drop) > 1):
-                cols_to_drop.append(col)
+        # 任何纯空间隔列（所有单元格仅为空白/空串/nan/none，含 HTML 空白占位列）在总列数 > 1 时安全移除
+        valid_vals = [
+            str(x).strip().strip('\xa0\u3000')
+            for x in df.iloc[:, c_idx]
+            if pd.notnull(x) and str(x).strip().strip('\xa0\u3000').lower() not in ['', 'nan', 'none', 'null']
+        ]
+        if len(valid_vals) == 0 and (len(df.columns) - len(cols_to_drop) > 1):
+            if is_placeholder_col or col_str == '':
+                cols_to_drop.append(c_idx)
     if cols_to_drop:
-        df = df.drop(columns=cols_to_drop)
+        _keep_col_indices = [i for i in range(len(df.columns)) if i not in cols_to_drop]
+        df = df.iloc[:, _keep_col_indices]
+
+    # 展开 MultiIndex 或字符串化元组列名（如 "('Tm(℃)', '范围')" -> "Tm(℃) > 范围"）
+    _flat_cols = []
+    for _ci, _cn in enumerate(df.columns):
+        _s_cn = str(_cn).strip()
+        _m_tup = re.match(r"^\(\s*['\"](.+?)['\"]\s*,\s*['\"](.+?)['\"]\s*\)$", _s_cn)
+        if isinstance(_cn, tuple):
+            _parts = [str(p).strip() for p in _cn if str(p).strip() and not re.match(r'^unnamed(?:[\s_:]*(?:\d+|level_\d+))*$', str(p).strip(), re.I)]
+            _dedup = []
+            for _p in _parts:
+                if not _dedup or _p != _dedup[-1]:
+                    _dedup.append(_p)
+            _flat_cols.append(' > '.join(_dedup) if _dedup else f"Col_{_ci+1}")
+        elif _m_tup:
+            _parts = [p.strip() for p in _m_tup.groups() if p.strip() and not re.match(r'^unnamed(?:[\s_:]*(?:\d+|level_\d+))*$', p.strip(), re.I)]
+            _dedup = []
+            for _p in _parts:
+                if not _dedup or _p != _dedup[-1]:
+                    _dedup.append(_p)
+            _flat_cols.append(' > '.join(_dedup) if _dedup else f"Col_{_ci+1}")
+        else:
+            _flat_cols.append(_cn)
+    if len(set(str(x) for x in _flat_cols)) < len(_flat_cols):
+        _seen_fc = {}
+        _uniq_fc = []
+        for _fc in _flat_cols:
+            _sfc = str(_fc)
+            if _sfc not in _seen_fc:
+                _seen_fc[_sfc] = 1
+                _uniq_fc.append(_fc)
+            else:
+                _seen_fc[_sfc] += 1
+                _uniq_fc.append(f"{_sfc}_{_seen_fc[_sfc]}")
+        _flat_cols = _uniq_fc
+    df.columns = _flat_cols
 
     # 识别并过滤噪声行与列索引行（严格依据位置、序列与表头证据）
     rows_to_drop = set()
@@ -1530,6 +1766,16 @@ def postprocess_dataframe(df, headers=None, preserve_scripts: bool = False):
             return pd.DataFrame()
 
     # 4. 原生规则 / 本地兜底路径的启发式清洗流水线
+    # 若表行极少但多列内部通过 '\n' 打包了大量数据行（典型如缺横线 pdfplumber 1×N 块），先展开再探测表头，
+    # 防止 _detect_and_promote_header 将整块数据误提升为列名。
+    if len(df) <= 3:
+        _multiline_blob_cells = sum(
+            1 for r_i in range(len(df)) for c_i in range(df.shape[1])
+            if isinstance(df.iat[r_i, c_i], str) and df.iat[r_i, c_i].count('\n') >= 3
+        )
+        if _multiline_blob_cells >= 2:
+            df = expand_multiline_subrows(df)
+
     # 步骤 A: 表头探测与层级重组
     df = _detect_and_promote_header(df)
 
@@ -2051,7 +2297,14 @@ def merge_cross_page_split_cells(prev_df: pd.DataFrame, next_df: pd.DataFrame) -
             merged_last[i] = n_val
 
     prev_df_copy = prev_df.copy()
-    prev_df_copy.iloc[-1] = merged_last
+    last_row_pos = len(prev_df_copy) - 1
+    for col_idx, val in enumerate(merged_last[:prev_df_copy.shape[1]]):
+        try:
+            prev_df_copy.iat[last_row_pos, col_idx] = val
+        except (TypeError, ValueError):
+            col_name = prev_df_copy.columns[col_idx]
+            prev_df_copy[col_name] = prev_df_copy[col_name].astype(object)
+            prev_df_copy.iat[last_row_pos, col_idx] = val
     next_df_copy = next_df.iloc[1:].reset_index(drop=True)
     return prev_df_copy, next_df_copy
 
@@ -2760,8 +3013,8 @@ def merge_continuation_tables(dfs):
         page_dist = abs(curr_page - prev_page) if (prev_page is not None and curr_page is not None) else None
         page_nearby = (page_dist is None) or (page_dist <= 2)
 
-        # 跨页续表必须满足标签完全相同且页码邻近(<=2页)，或者明确带有续表标识且页码邻近，或者无标签且列数/语义高度匹配
-        is_same_label = bool(lbl and prev_lbl and lbl.lower() == prev_lbl.lower() and page_nearby)
+        # 跨页续表必须满足标签等价(含 Table N <-> 表N)且页码邻近(<=2页)，或者明确带有续表标识且页码邻近，或者无标签且列数/语义高度匹配
+        is_same_label = bool(lbl and prev_lbl and table_labels_equivalent(lbl, prev_lbl) and page_nearby)
         raw_lbl = str(df.attrs.get('label', '')).lower()
         title_str = str(df.attrs.get('table_title', '')).lower()
         combined_hint = f"{raw_lbl} {title_str}"
@@ -2854,8 +3107,27 @@ def merge_continuation_tables(dfs):
             and (type_sim >= 0.70 or col_jaccard >= 0.60 or is_explicit_cont)
         )
 
-        # 对无标签续表应用几何防误并护栏（双栏左右完全错列或上下页间明显隔开一整页正文时拒绝盲目合并）
-        geom_blocks_unlabeled = (not is_explicit_cont) and (not is_same_label) and (x_misaligned or far_from_boundary)
+        # 对无标签/跨引擎无坐标续表应用严格防误并护栏（防止 text_alignment / bbox=None 碎片吞并或列集合爆炸为 33 列稀疏矩阵）
+        src_prev = str(prev_df.attrs.get('source') or prev_df.attrs.get('extractor') or '').lower()
+        src_curr = str(df.attrs.get('source') or df.attrs.get('extractor') or '').lower()
+        _low_tier_bboxless = {'text_alignment', 'pdf_inspector'}
+        _cross_engine_unboxed = bool(
+            (prev_bbox is None or curr_bbox is None)
+            and src_prev and src_curr and src_prev != src_curr
+            and (src_prev in _low_tier_bboxless or src_curr in _low_tier_bboxless)
+        )
+        _col_union_explosion = bool(
+            not is_same_label
+            and not is_explicit_cont
+            and not has_placeholder_or_seq_cols
+            and not cols_are_data
+            and (len(norm_curr_cols | norm_prev_cols) > max(len(norm_curr_cols), len(norm_prev_cols)) + 3)
+        )
+        geom_blocks_unlabeled = (
+            (not is_explicit_cont)
+            and (not is_same_label)
+            and (x_misaligned or far_from_boundary or _cross_engine_unboxed or _col_union_explosion)
+        )
 
         is_unlabeled_cont = (
             not geom_blocks_unlabeled
@@ -2876,11 +3148,20 @@ def merge_continuation_tables(dfs):
                 return None
             nl = norm_label(label_or_title)
             if nl:
+                ck = canonicalize_table_label_key(nl)
+                if ck is not None:
+                    return f"{ck[0]}:{ck[1]}"
                 m = TABLE_LABEL_RE.search(nl)
                 if m:
+                    ck_m = canonicalize_table_label_key(m.group(0))
+                    if ck_m is not None:
+                        return f"{ck_m[0]}:{ck_m[1]}"
                     return m.group(0).lower().replace(' ', '')
                 m_simple = re.search(r'(?:table|表|tab\.)\s*([0-9a-zA-Z\.\-_]+)', nl, re.IGNORECASE)
                 if m_simple:
+                    ck_s = canonicalize_table_label_key(m_simple.group(0))
+                    if ck_s is not None:
+                        return f"{ck_s[0]}:{ck_s[1]}"
                     return f"table{m_simple.group(1).lower()}"
                 return None
             return None
@@ -2891,7 +3172,7 @@ def merge_continuation_tables(dfs):
         # 描述性续表标题（如 Chemical composition (continued)）未指定冲突表号，绝不视为表号冲突。
         has_label_conflict = bool(
             (curr_tid and prev_tid and curr_tid != prev_tid) or
-            (lbl and prev_lbl and curr_tid is None and prev_tid is None and not is_explicit_cont and not df.attrs.get('is_continuation') and lbl.lower() != prev_lbl.lower())
+            (lbl and prev_lbl and curr_tid is None and prev_tid is None and not is_explicit_cont and not df.attrs.get('is_continuation') and not table_labels_equivalent(lbl, prev_lbl))
         )
 
         if has_label_conflict:
@@ -2945,9 +3226,27 @@ def merge_continuation_tables(dfs):
                 current_group = [df]
                 continue
 
-            # 否则确系同页同标签重复提取，保留质量更好/单元格更完整的版本，不作追加
+            # 否则确系同页同标签重复提取，保留质量更好/单元格更完整的版本，不作追加；并继承更优的中文表号/标题
             if df.size > prev_df.size:
+                if (
+                    prev_df.attrs.get('label')
+                    and not str(prev_df.attrs.get('label', '')).startswith('Table ')
+                    and str(df.attrs.get('label', '')).startswith('Table ')
+                    and table_labels_equivalent(prev_df.attrs.get('label'), df.attrs.get('label'))
+                ):
+                    df.attrs['label'] = prev_df.attrs['label']
+                    if prev_df.attrs.get('table_title') and not re.search(r'[\u4e00-\u9fff]', str(df.attrs.get('table_title') or '')):
+                        df.attrs['table_title'] = prev_df.attrs['table_title']
                 current_group[-1] = df
+            elif (
+                df.attrs.get('label')
+                and not str(df.attrs.get('label', '')).startswith('Table ')
+                and str(prev_df.attrs.get('label', '')).startswith('Table ')
+                and table_labels_equivalent(df.attrs.get('label'), prev_df.attrs.get('label'))
+            ):
+                prev_df.attrs['label'] = df.attrs['label']
+                if df.attrs.get('table_title') and not re.search(r'[\u4e00-\u9fff]', str(prev_df.attrs.get('table_title') or '')):
+                    prev_df.attrs['table_title'] = df.attrs['table_title']
             continue
 
         if is_same_page_cont and cols_match and not has_label_conflict:

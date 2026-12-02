@@ -78,9 +78,9 @@ except ImportError:
     pd = None
 
 try:
-    from .common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_table_squeezed, is_table_low_quality, is_metadata_table, is_markdown_separator, df_map, make_unique_columns, teds_similarity
+    from .common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_table_squeezed, is_table_low_quality, is_metadata_table, is_markdown_separator, df_map, make_unique_columns, teds_similarity, table_labels_equivalent, canonicalize_table_label_key, is_font_garbled_dataframe
 except ImportError:
-    from common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_table_squeezed, is_table_low_quality, is_metadata_table, is_markdown_separator, df_map, make_unique_columns, teds_similarity
+    from common import format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_table_squeezed, is_table_low_quality, is_metadata_table, is_markdown_separator, df_map, make_unique_columns, teds_similarity, table_labels_equivalent, canonicalize_table_label_key, is_font_garbled_dataframe
 
 
 import sys
@@ -1210,8 +1210,11 @@ def extract_via_pdfplumber(pdf_path: str, pages: Optional[List[int]] = None) -> 
                     )
                     fb_parsed = [
                         r for r in _parse_plumber_tables(fallback_tables)
-                        if (r['df'].shape[1] >= 2 and r['df'].shape[0] >= 1)
-                        or (r['df'].shape[1] == 1 and r['df'].shape[0] >= 2)
+                        if (
+                            (r['df'].shape[1] >= 2 and r['df'].shape[0] >= 1)
+                            or (r['df'].shape[1] == 1 and r['df'].shape[0] >= 2)
+                        )
+                        and not _is_table_low_quality_after_clean(dict(r))
                     ]
                     _add_plumber_complement(fb_parsed)
                 except Exception as e_fb:
@@ -1333,14 +1336,36 @@ def extract_via_camelot(pdf_path: str, pages: Optional[List[int]] = None) -> Lis
                                 df = df.iloc[1:].reset_index(drop=True)
                                 df.columns = make_unique_columns(header_vals)
 
+                        if is_font_garbled_dataframe(df) or _is_table_low_quality_after_clean({'df': df}):
+                            continue
+
                         t_bbox = None
                         raw_bbox = getattr(table, '_bbox', None) or getattr(table, 'bbox', None)
                         if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
                             try:
                                 x0, y0_b, x1, y1_t = [float(v) for v in raw_bbox]
                                 if doc_fitz is not None and 0 <= page_idx < len(doc_fitz) and y1_t > y0_b:
-                                    p_h = float(doc_fitz[page_idx].rect.height)
-                                    t_bbox = [x0, max(0.0, p_h - y1_t), x1, min(p_h, p_h - y0_b)]
+                                    pg_obj = doc_fitz[page_idx]
+                                    mb = getattr(pg_obj, 'mediabox', pg_obj.rect)
+                                    mb_w = float(mb.width)
+                                    mb_h = float(mb.height)
+                                    c_rot = str(getattr(table, 'rotation', '') or '').strip().lower()
+                                    if c_rot == 'clockwise':
+                                        ux0, uy0 = min(y0_b, y1_t), min(x0, x1)
+                                        ux1, uy1 = max(y0_b, y1_t), max(x0, x1)
+                                    elif c_rot == 'anticlockwise':
+                                        ux0, uy0 = mb_w - max(y0_b, y1_t), mb_h - max(x0, x1)
+                                        ux1, uy1 = mb_w - min(y0_b, y1_t), mb_h - min(x0, x1)
+                                    else:
+                                        ux0, uy0 = x0, max(0.0, mb_h - y1_t)
+                                        ux1, uy1 = x1, min(mb_h, mb_h - y0_b)
+                                    raw_r = fitz.Rect(ux0, uy0, ux1, uy1)
+                                    p_rot = getattr(pg_obj, 'rotation', 0)
+                                    if isinstance(p_rot, (int, float)) and (p_rot % 360 != 0) and hasattr(pg_obj, 'rotation_matrix'):
+                                        vis_r = raw_r * pg_obj.rotation_matrix
+                                        t_bbox = [min(vis_r.x0, vis_r.x1), min(vis_r.y0, vis_r.y1), max(vis_r.x0, vis_r.x1), max(vis_r.y0, vis_r.y1)]
+                                    else:
+                                        t_bbox = [raw_r.x0, raw_r.y0, raw_r.x1, raw_r.y1]
                                 else:
                                     t_bbox = [x0, y0_b, x1, y1_t]
                             except Exception:
@@ -1601,8 +1626,9 @@ def _gmft_hf_offline_if_cached():
             import huggingface_hub.constants as hc_mod
             hc = hc_mod
             hub_cache = str(getattr(hc, "HF_HUB_CACHE", os.path.expanduser("~/.cache/huggingface/hub")))
-            required = (
-                "models--microsoft--table-transformer-detection",
+            det_repo = "models--microsoft--table-transformer-detection"
+            rec_repos = (
+                "models--microsoft--table-transformer-structure-recognition",
                 "models--microsoft--table-transformer-structure-recognition-v1.1-all",
             )
             def _has_snaps(repo):
@@ -1611,7 +1637,7 @@ def _gmft_hf_offline_if_cached():
                     os.path.isdir(os.path.join(snaps, rev)) and os.listdir(os.path.join(snaps, rev))
                     for rev in os.listdir(snaps)
                 )
-            if all(_has_snaps(r) for r in required):
+            if _has_snaps(det_repo) and any(_has_snaps(r) for r in rec_repos):
                 prev_attr = getattr(hc, "HF_HUB_OFFLINE", False)
                 hc.HF_HUB_OFFLINE = True
                 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -2212,6 +2238,40 @@ def _get_bbox_dominant_angle(pdf_doc, page_idx: int, bbox) -> Tuple[int, float]:
     return 0, 0.0
 
 
+_TEXT_LAYER_EXTRACTORS = frozenset({
+    'pdf_inspector_structure', 'pdf_inspector', 'pymupdf4llm',
+    'camelot', 'camelot_lattice', 'camelot_stream',
+    'find_tables', 'text_alignment', 'pdfplumber',
+})
+
+
+def _is_font_garbled_candidate(item_or_df: Any, src_name: Optional[str] = None, pdf_doc=None) -> bool:
+    is_dict = isinstance(item_or_df, dict)
+    df = item_or_df.get('df') if is_dict else item_or_df
+    if df is None or getattr(df, 'empty', True):
+        return False
+    if is_font_garbled_dataframe(df):
+        return True
+    ext = (src_name or (item_or_df.get('extractor') if is_dict else None) or (df.attrs.get('extractor') if hasattr(df, 'attrs') else '') or '').strip().lower()
+    if ext in _TEXT_LAYER_EXTRACTORS and pdf_doc is not None and is_dict:
+        bbox = item_or_df.get('pdf_bbox') or item_or_df.get('bbox') or df.attrs.get('pdf_bbox') or df.attrs.get('bbox')
+        p_idx = item_or_df.get('page_idx') if item_or_df.get('page_idx') is not None else df.attrs.get('page_idx')
+        if bbox is not None and isinstance(p_idx, int) and 0 <= p_idx < len(pdf_doc):
+            try:
+                import pymupdf as fitz
+                rect = fitz.Rect(float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+                if not rect.is_empty and rect.width > 5 and rect.height > 5:
+                    raw_txt = pdf_doc[p_idx].get_text('text', clip=rect) or ''
+                    c0_cnt = len(re.findall(r'[\x01-\x08\x0b\x0c\x0e-\x1f\ufffd]', raw_txt))
+                    if c0_cnt >= 4 and len(raw_txt.strip()) > 0 and (c0_cnt / max(1, len(raw_txt))) >= 0.03:
+                        df_txt = " ".join(str(v) for v in df.values.flatten() if v is not None)
+                        if len(re.findall(r'[\u4e00-\u9fff]', df_txt)) <= 2:
+                            return True
+            except Exception:
+                pass
+    return False
+
+
 def _is_sideways_garbled_candidate(item_or_df: Any, src_name: Optional[str] = None, pdf_doc=None) -> bool:
     is_dict = isinstance(item_or_df, dict)
     df = item_or_df.get('df') if is_dict else item_or_df
@@ -2324,14 +2384,14 @@ def _align_page_tables(
                     existing_label = (existing_df.attrs.get('label') if existing_df is not None and hasattr(existing_df, 'attrs') else None) or existing_tbl.get('label')
                     score = 0.0
 
-                    # 1. 显式表号标签冲突检查 (如 Table 1 vs Table 2，绝对严禁聚入同簇；回退编号不参与硬冲突判定)
+                    # 1. 显式表号标签冲突检查 (如 Table 1 vs Table 2，绝对严禁聚入同簇；回退编号不参与硬冲突判定；双语 Table N / 表N 等价)
                     tbl_is_fb = bool(tbl_df is not None and hasattr(tbl_df, 'attrs') and tbl_df.attrs.get('_label_is_fallback'))
                     ex_is_fb = bool(existing_df is not None and hasattr(existing_df, 'attrs') and existing_df.attrs.get('_label_is_fallback'))
                     fmt1 = format_table_label(tbl_label) if tbl_label else None
                     fmt2 = format_table_label(existing_label) if existing_label else None
                     vfmt1 = None if tbl_is_fb else fmt1
                     vfmt2 = None if ex_is_fb else fmt2
-                    if vfmt1 and vfmt2 and vfmt1 != vfmt2:
+                    if vfmt1 and vfmt2 and not table_labels_equivalent(vfmt1, vfmt2):
                         cluster_disqualified = True
                         break
 
@@ -2367,7 +2427,7 @@ def _align_page_tables(
                     # 空间匹配但内容无关时，禁止聚类（避免同页嵌套/相邻两表被合并覆盖误杀）；
                     # 但强同位重叠 (iou >= 0.50 或 iom >= 0.75 且面积比 <= 2.5) 且无冲突显式表号时，允许聚类供投票择优
                     if spatial_matched:
-                        has_same_fmt_label = bool(tbl_label and existing_label and format_table_label(tbl_label) == format_table_label(existing_label))
+                        has_same_fmt_label = bool(tbl_label and existing_label and table_labels_equivalent(tbl_label, existing_label))
                         if sim < 0.40 and not has_same_fmt_label and not strong_spatial_match:
                             cluster_disqualified = True
                             break
@@ -2382,9 +2442,9 @@ def _align_page_tables(
                             min_toks = min(n1, n2)
                             matched_unboxed = bool(min_toks >= 4 and max(c1, c2) >= 0.85)
                             if not matched_unboxed:
-                                same_verified_lbl = bool(vfmt1 and vfmt2 and vfmt1 == vfmt2)
-                                tbl_bad = _is_sideways_garbled_candidate(tbl, src, pdf_doc=pdf_doc) or _is_upside_down_header_table(tbl_df)
-                                ex_bad = _is_sideways_garbled_candidate(existing_tbl, existing_src, pdf_doc=pdf_doc) or _is_upside_down_header_table(existing_df)
+                                same_verified_lbl = bool(vfmt1 and vfmt2 and table_labels_equivalent(vfmt1, vfmt2))
+                                tbl_bad = _is_sideways_garbled_candidate(tbl, src, pdf_doc=pdf_doc) or _is_font_garbled_candidate(tbl, src, pdf_doc=pdf_doc) or _is_upside_down_header_table(tbl_df)
+                                ex_bad = _is_sideways_garbled_candidate(existing_tbl, existing_src, pdf_doc=pdf_doc) or _is_font_garbled_candidate(existing_tbl, existing_src, pdf_doc=pdf_doc) or _is_upside_down_header_table(existing_df)
                                 if tbl_bad != ex_bad:
                                     g_df, c_df = (tbl_df, existing_df) if tbl_bad else (existing_df, tbl_df)
                                     matched_unboxed = _degraded_matches_clean(g_df, c_df, same_verified_label=same_verified_lbl)
@@ -2475,7 +2535,7 @@ def three_way_vote(
             all_pages.add(t.get('page_idx', 0))
 
     # 优先级排序：结构树绝对优先，pdf_inspector 与 pymupdf4llm/gmft 语义紧随其后，rapid_table 结构紧随其后，find_tables 与 img2table 矢量形态紧随其后
-    priority = ['pdf_inspector_structure', 'pdf_inspector', 'pymupdf4llm', 'gmft', 'rapid_table', 'find_tables', 'img2table', 'text_alignment', 'pdfplumber', 'camelot']
+    priority = ['pdf_inspector_structure', 'pdf_inspector', 'pymupdf4llm', 'gmft', 'find_tables', 'pdfplumber', 'camelot', 'rapid_table', 'img2table', 'text_alignment']
 
     pdf_doc = None
     if pdf_path and isinstance(pdf_path, str) and os.path.isfile(pdf_path):
@@ -2514,6 +2574,7 @@ def three_way_vote(
             garbled_srcs = {
                 s for s in src_names
                 if _is_sideways_garbled_candidate(candidates[s], s, pdf_doc=pdf_doc)
+                or _is_font_garbled_candidate(candidates[s], s, pdf_doc=pdf_doc)
             }
             inverted_srcs = {
                 s for s in src_names
@@ -2576,12 +2637,17 @@ def three_way_vote(
             # 列挤压质量检查与自动纠正：
             # 若选出的候选表存在列挤压（如数值挤在同一单元格），且同页有未挤压的候选表，则自动切换为未挤压版本
             if best_result is not None and is_table_squeezed(best_result['df']):
-                for alt_name in ['pdf_inspector_structure', 'gmft', 'img2table', 'text_alignment', 'pdfplumber', 'camelot', 'pdf_inspector']:
-                    if alt_name in candidates and alt_name not in garbled_srcs and not is_table_squeezed(candidates[alt_name]['df']) and not _is_table_low_quality_after_clean(candidates[alt_name]):
-                        logs.append(f"Page {page+1} Table {tbl_idx+1}: {best_extractor} 存在列挤压问题 → 自动切换为未挤压的 {alt_name}")
-                        best_result = candidates[alt_name]
-                        best_extractor = alt_name
-                        break
+                _best_rows = len(best_result['df']) if best_result.get('df') is not None else 0
+                for alt_name in ['pdf_inspector_structure', 'gmft', 'pymupdf4llm', 'find_tables', 'camelot', 'rapid_table', 'img2table', 'text_alignment', 'pdfplumber', 'pdf_inspector']:
+                    if alt_name in candidates and alt_name not in garbled_srcs:
+                        _alt_df = candidates[alt_name].get('df')
+                        if _alt_df is None or (_best_rows >= 5 and len(_alt_df) <= 2):
+                            continue
+                        if not is_table_squeezed(_alt_df) and not _is_table_low_quality_after_clean(candidates[alt_name]):
+                            logs.append(f"Page {page+1} Table {tbl_idx+1}: {best_extractor} 存在列挤压问题 → 自动切换为未挤压的 {alt_name}")
+                            best_result = candidates[alt_name]
+                            best_extractor = alt_name
+                            break
 
             # 低质量/损坏表格检查（先尝试 postprocess_dataframe 清洗修复表头/占位列/尾注后再判定）：
             # 若选出的候选表混入正文段落、章节标题或有效数据极度稀疏，检查是否有合格候选；若全不合格则剔除，留待 Step 3b PaddleOCR-VL 识别
@@ -2623,11 +2689,12 @@ def three_way_vote(
                         c_df_attrs = c['df'].attrs if hasattr(c['df'], 'attrs') else {}
                         cand_label = c_df_attrs.get('label')
                         if cand_label and not cand_label.startswith('Table ') and not c_df_attrs.get('_label_is_fallback'):
-                            best_result['df'].attrs['label'] = cand_label
-                            best_result['df'].attrs.pop('_label_is_fallback', None)
-                            if 'label' in best_result:
-                                best_result['label'] = cand_label
-                            break
+                            if not best_label or table_labels_equivalent(best_label, cand_label):
+                                best_result['df'].attrs['label'] = cand_label
+                                best_result['df'].attrs.pop('_label_is_fallback', None)
+                                if 'label' in best_result:
+                                    best_result['label'] = cand_label
+                                break
                 
                 best_result['df'].attrs['vote_extractor'] = best_extractor
                 best_result['df'].attrs['extractor'] = best_extractor
@@ -2652,9 +2719,9 @@ def three_way_vote(
                     c_lbl = c_it.get('label') or (c_df.attrs.get('label') if c_df is not None else None)
                     c_is_fb = bool(c_df.attrs.get('_label_is_fallback')) if c_df is not None and hasattr(c_df, 'attrs') else False
                     c_fmt = (format_table_label(c_lbl) if c_lbl else None) if not c_is_fb else None
-                    if g_fmt and c_fmt and g_fmt != c_fmt:
+                    if g_fmt and c_fmt and not table_labels_equivalent(g_fmt, c_fmt):
                         continue
-                    same_lbl = bool(g_fmt and c_fmt and g_fmt == c_fmt)
+                    same_lbl = bool(g_fmt and c_fmt and table_labels_equivalent(g_fmt, c_fmt))
                     if _degraded_matches_clean(g_df, c_df, same_verified_label=same_lbl):
                         shadowed_by = c_it
                         break
@@ -2714,22 +2781,42 @@ def _extractor_rank_for_dedup(item: Dict[str, Any]) -> int:
     order = {
         'pdf_inspector_structure': 110,
         'mineru_api': 105,
+        'mineru_cli': 105,
+        'mineru': 105,
         'pdf_inspector': 100,
         'pymupdf4llm': 90,
         'gmft': 85,
+        'gmft_tatr': 85,
         'rapid_table': 80,
         'paddleocr_vl': 78,
+        'paddleocr_vl_crop': 78,
+        'paddleocr_vl_fullpage': 78,
         'pp_structure': 75,
+        'ppstructure_vlm': 75,
+        'ppstructure': 75,
         'docling': 72,
         'camelot_lattice': 68,
         'camelot_stream': 66,
         'camelot': 65,
         'img2table': 55,
+        'table_crop_fallback': 52,
         'find_tables': 40,
         'text_alignment': 30,
         'pdfplumber': 20,
     }
-    return order.get(ext, 50)
+    if ext in order:
+        return order[ext]
+    if ext.startswith('mineru'):
+        return 105
+    if ext.startswith('paddleocr_vl'):
+        return 78
+    if ext.startswith('gmft'):
+        return 85
+    if ext.startswith('pp_structure') or ext.startswith('ppstructure'):
+        return 75
+    if ext.startswith('camelot'):
+        return 65
+    return 50
 
 
 def _dedup_same_page_tables(
@@ -2764,17 +2851,21 @@ def _dedup_same_page_tables(
             return None
         return format_table_label(str(lbl))
 
-    def _quality_key(item: Dict[str, Any]) -> Tuple[int, int, int, int, int, int, int, int]:
+    def _quality_key(item: Dict[str, Any]) -> Tuple[int, int, int, int, int, int, int, int, int]:
         df = item.get('df')
         is_empty = 1 if (df is None or getattr(df, 'empty', True)) else 0
-        is_g = 1 if _is_sideways_garbled_candidate(item, pdf_doc=pdf_doc) else 0
+        is_g = 1 if (
+            _is_sideways_garbled_candidate(item, pdf_doc=pdf_doc)
+            or _is_font_garbled_candidate(item, pdf_doc=pdf_doc)
+        ) else 0
         is_inv = 1 if (df is not None and not is_empty and _is_upside_down_header_table(df)) else 0
         is_sq = 1 if (df is not None and not is_empty and is_table_squeezed(df)) else 0
         is_low = 1 if _is_table_low_quality_after_clean(item) else 0
+        is_single_col = 1 if (df is not None and not is_empty and len(getattr(df, 'columns', [])) <= 1) else 0
         has_verified_lbl = 1 if _verified_fmt_label(item) else 0
         rank = _extractor_rank_for_dedup(item)
         cells = int(df.size) if (df is not None and hasattr(df, 'size')) else 0
-        return (-is_empty, -is_low, -is_g, -is_inv, -is_sq, rank, has_verified_lbl, cells)
+        return (-is_empty, -is_low, -is_g, -is_inv, -is_sq, -is_single_col, rank, has_verified_lbl, cells)
 
     try:
         indexed = list(enumerate(results))
@@ -2798,7 +2889,10 @@ def _dedup_same_page_tables(
                 else (cand_df.attrs.get('bbox_format') if cand_df is not None and hasattr(cand_df, 'attrs') else None)
             )
             cand_fmt_lbl = _verified_fmt_label(cand)
-            cand_garbled = _is_sideways_garbled_candidate(cand, pdf_doc=pdf_doc)
+            cand_garbled = (
+                _is_sideways_garbled_candidate(cand, pdf_doc=pdf_doc)
+                or _is_font_garbled_candidate(cand, pdf_doc=pdf_doc)
+            )
             cand_inverted = bool(cand_df is not None and not getattr(cand_df, 'empty', True) and _is_upside_down_header_table(cand_df))
             cand_bad = cand_garbled or cand_inverted
 
@@ -2812,10 +2906,13 @@ def _dedup_same_page_tables(
                     continue
 
                 kept_fmt_lbl = _verified_fmt_label(kept)
-                if cand_fmt_lbl and kept_fmt_lbl and cand_fmt_lbl != kept_fmt_lbl:
+                if cand_fmt_lbl and kept_fmt_lbl and not table_labels_equivalent(cand_fmt_lbl, kept_fmt_lbl):
                     continue
-                same_verified_lbl = bool(cand_fmt_lbl and kept_fmt_lbl and cand_fmt_lbl == kept_fmt_lbl)
-                kept_garbled = _is_sideways_garbled_candidate(kept, pdf_doc=pdf_doc)
+                same_verified_lbl = bool(cand_fmt_lbl and kept_fmt_lbl and table_labels_equivalent(cand_fmt_lbl, kept_fmt_lbl))
+                kept_garbled = (
+                    _is_sideways_garbled_candidate(kept, pdf_doc=pdf_doc)
+                    or _is_font_garbled_candidate(kept, pdf_doc=pdf_doc)
+                )
                 kept_inverted = bool(kept_df is not None and not getattr(kept_df, 'empty', True) and _is_upside_down_header_table(kept_df))
                 kept_bad = kept_garbled or kept_inverted
 
@@ -2839,9 +2936,12 @@ def _dedup_same_page_tables(
                         is_dup = True
                     elif iom >= 0.80 and cand_df is not None and kept_df is not None:
                         cov_kc, n_kc = _atomic_token_containment(kept_df, cand_df, allow_reversed=False)
+                        cov_ck, n_ck = _atomic_token_containment(cand_df, kept_df, allow_reversed=False)
                         kept_ne = sum(1 for v in kept_df.values.flatten() if v is not None and str(v).strip() not in ('', 'nan', 'none'))
                         cand_ne = sum(1 for v in cand_df.values.flatten() if v is not None and str(v).strip() not in ('', 'nan', 'none'))
                         if n_kc >= 4 and cov_kc >= 0.90 and cand_ne <= max(kept_ne * 1.6, kept_ne + 6):
+                            is_dup = True
+                        elif iom >= 0.85 and len(kept_df) >= len(cand_df) and n_kc >= 4 and (cov_kc >= 0.65 or (n_ck >= 4 and cov_ck >= 0.70)):
                             is_dup = True
                     elif iou == 0.0 and iom == 0.0:
                         if cand_bad and cand_df is not None and kept_df is not None:
@@ -2891,12 +2991,20 @@ def _dedup_same_page_tables(
             if matched_winner is not None:
                 w_df = matched_winner.get('df')
                 if w_df is not None and cand_df is not None and hasattr(w_df, 'attrs') and hasattr(cand_df, 'attrs'):
-                    if not _verified_fmt_label(matched_winner) and _verified_fmt_label(cand):
+                    w_vfmt = _verified_fmt_label(matched_winner)
+                    c_vfmt = _verified_fmt_label(cand)
+                    if not w_vfmt and c_vfmt:
                         w_df.attrs['label'] = cand_df.attrs.get('label') or cand.get('label')
                         matched_winner['label'] = w_df.attrs['label']
                         w_df.attrs.pop('_label_is_fallback', None)
-                    if (not w_df.attrs.get('table_title') or w_df.attrs.get('table_title') == w_df.attrs.get('label')) and cand_df.attrs.get('table_title'):
-                        w_df.attrs['table_title'] = cand_df.attrs.get('table_title')
+                    elif w_vfmt and c_vfmt and table_labels_equivalent(w_vfmt, c_vfmt):
+                        if str(w_vfmt).startswith('Table ') and not str(c_vfmt).startswith('Table '):
+                            w_df.attrs['label'] = cand_df.attrs.get('label') or cand.get('label')
+                            matched_winner['label'] = w_df.attrs['label']
+                    c_title = cand_df.attrs.get('table_title') or ''
+                    w_title = w_df.attrs.get('table_title') or ''
+                    if (not w_title or w_title == w_df.attrs.get('label')) and c_title:
+                        w_df.attrs['table_title'] = c_title
                 continue
 
             kept_indices.append((orig_idx, cand))
@@ -2920,6 +3028,8 @@ def _is_table_low_quality_after_clean(item_or_df: Any) -> bool:
     is_dict = isinstance(item_or_df, dict)
     df = item_or_df.get('df') if is_dict else item_or_df
     if df is None or not hasattr(df, 'empty') or df.empty:
+        return True
+    if is_font_garbled_dataframe(df):
         return True
     if not is_table_low_quality(df) and not is_metadata_table(df):
         return False
@@ -3354,6 +3464,7 @@ def is_valid_caption_line(line: str) -> Tuple[bool, Optional[str], Optional[str]
         return False, None, None
     raw_lbl = m.group(1).strip()
     title = m.group(2).strip()
+    sep_part = line[m.end(1):m.start(2)]
     # 去除括号内部内容后再检查是否有正文标点（保留仅以句号结尾或后接表注/单位的中文表标题，过滤正文长句）
     title_no_brackets = re.sub(r'（.*?）|\(.*?\)', '', title)
     if any(p in title_no_brackets for p in ['！', '？', '!', '?']):
@@ -3369,8 +3480,22 @@ def is_valid_caption_line(line: str) -> Tuple[bool, Optional[str], Optional[str]
             return False, None, None
         if re.search(r'(?:所示|可知|可见|看出|表明|显示|如下|为此|因此|列出了|给出了|汇总了)$', before_dot.strip()):
             return False, None, None
-    # 排除正文常用引导词/代词/动词开头或结尾（正文引用行）
-    if any(title.startswith(p) for p in [')', '）', '中', '可以', '所示', '可知', '看出', '见', '综合表达', '显示', '表明', '为', '是', '由', '在中', '对于', '根据', '列出了', '给出了', '汇总了', '统计了', '总结了', '展示了', '反映了', '提供了', '对比了', '分析了', 'shown', 'listed', 'summarized']):
+    # 排除正文常用引导词/代词/动词开头或结尾（注意区分 "表1中列出" 与正规标题 "表1 中国部分..."）
+    if any(title.startswith(p) for p in [')', '）', ';', '；', ',', '，', '可以', '所示', '可知', '看出', '见', '综合表达', '显示', '表明', '在中', '对于', '根据', '列出了', '给出了', '汇总了', '统计了', '总结了', '展示了', '反映了', '提供了', '对比了', '分析了', 'shown', 'listed', 'summarized']):
+        return False, None, None
+    if not sep_part and any(title.startswith(p) for p in ['中', '为', '是', '由']):
+        return False, None, None
+    if re.match(r'^中(?:的|所|列|给|可|显|表|汇|统|展|反|提|包|含|各|[，。；,\s]|$)', title):
+        return False, None, None
+    if re.search(r'\b(?:in|of|on|from|to|with|for|by|as)-$', title.strip(), re.IGNORECASE):
+        return False, None, None
+    if re.search(r'\.\s+[A-Z]', title_no_brackets):
+        _eb, _ea = title_no_brackets.split('.', 1)
+        _ea_s = _ea.strip()
+        if not re.match(r'^(?:Note|Notes|Source|Continued|Abbreviations|All\s+values|Data|Values|Units?|BDL|n\.d\.|\*)', _ea_s, re.IGNORECASE):
+            if re.search(r'\b(?:were|was|are|is|has|have|had|can|could|may|might|showed|indicated|discussed|described|illustrated|summarized|presented)\b', _eb, re.IGNORECASE):
+                return False, None, None
+    if re.match(r'^(?:are|is|was|were|can|may|show|shows|shown|listed|summarized|presented|described|reported|discussed)\b', title.strip(), re.IGNORECASE):
         return False, None, None
     if any(title.endswith(p) for p in ['所示', '可以看出', '表明', '可知', '见表', '来自表', '列入表', 'shown in', 'listed in']):
         return False, None, None
@@ -3428,7 +3553,26 @@ def reconcile_table_captions(all_results: List[Dict[str, Any]], pdf_path: str) -
                         full_title = f"{lbl} {title}".strip() if title else lbl
                         caps.append({'label': lbl, 'title': full_title, 'y0': y0})
                 if caps:
-                    caption_map[p_idx] = sorted(caps, key=lambda c: c['y0'])
+                    caps_sorted = sorted(caps, key=lambda c: c['y0'])
+                    dedup_caps = []
+                    canon_cap_idx: Dict[Tuple[str, str], int] = {}
+                    for c in caps_sorted:
+                        ck = canonicalize_table_label_key(c['label'])
+                        if ck is not None and ck in canon_cap_idx:
+                            ex_c = dedup_caps[canon_cap_idx[ck]]
+                            ex_is_en = str(ex_c['label']).startswith('Table ')
+                            c_is_en = str(c['label']).startswith('Table ')
+                            if ex_is_en and not c_is_en:
+                                ex_c['label'] = c['label']
+                                if c['title'] and (re.search(r'[\u4e00-\u9fff]', c['title']) or len(c['title']) >= len(ex_c['title'])):
+                                    ex_c['title'] = c['title']
+                            elif (not c_is_en == ex_is_en) and len(c['title']) > len(ex_c['title']) and not ex_c['title']:
+                                ex_c['title'] = c['title']
+                        else:
+                            if ck is not None:
+                                canon_cap_idx[ck] = len(dedup_caps)
+                            dedup_caps.append(c)
+                    caption_map[p_idx] = dedup_caps
 
         is_chinese_doc = (total_cn / max(1, total_char)) > 0.05
 
@@ -3447,9 +3591,48 @@ def reconcile_table_captions(all_results: List[Dict[str, Any]], pdf_path: str) -
         all_results.sort(key=lambda r: (r.get('page_idx', 0), r.get('table_idx', 0)))
 
         used_captions = set()
+        used_canon_keys = set()
+        used_fallbacks = set()
+        reserved_doc_labels = set()
+        reserved_canon_keys = set()
+        for _cap_list in caption_map.values():
+            for _cap in _cap_list:
+                if _cap.get('label'):
+                    reserved_doc_labels.add(_cap['label'])
+                    _ck = canonicalize_table_label_key(_cap['label'])
+                    if _ck is not None:
+                        reserved_canon_keys.add(_ck)
+        for _r_pre in all_results:
+            _df_pre = _r_pre.get('df')
+            if _df_pre is not None and not _df_pre.attrs.get('_label_is_fallback'):
+                _lbl_pre = _df_pre.attrs.get('label', '')
+                if _lbl_pre and TABLE_LABEL_RE.match(str(_lbl_pre).strip()):
+                    _fmt_pre = format_table_label(_lbl_pre)
+                    reserved_doc_labels.add(_fmt_pre)
+                    _ck_pre = canonicalize_table_label_key(_fmt_pre)
+                    if _ck_pre is not None:
+                        reserved_canon_keys.add(_ck_pre)
+
+        def _mark_caption_used(lbl_str: str) -> None:
+            if not lbl_str:
+                return
+            used_captions.add(lbl_str)
+            _ck_u = canonicalize_table_label_key(lbl_str)
+            if _ck_u is not None:
+                used_canon_keys.add(_ck_u)
+
+        def _is_caption_used(lbl_str: str) -> bool:
+            if not lbl_str:
+                return False
+            if lbl_str in used_captions:
+                return True
+            _ck_u = canonicalize_table_label_key(lbl_str)
+            return _ck_u is not None and _ck_u in used_canon_keys
+
         page_table_count = {}
         fallback_counter = 0
 
+        # Pass 1: 先分配全部真实/命中声明/跨页续表表号（fallback 标签不得抢占后续真实表号）
         for r in all_results:
             df = r.get('df')
             if df is None:
@@ -3466,43 +3649,59 @@ def reconcile_table_captions(all_results: List[Dict[str, Any]], pdf_path: str) -
             assigned_title = None
 
             # 1. 如果表格自带由 OCR/VLM 精准解析出的真实独立表号（如 表1, 表2, 附表1, Table 1 等），优先采信
-            is_fallback_label = False
             if curr_label and not curr_is_fb and TABLE_LABEL_RE.match(curr_label.strip()):
                 assigned_label = format_table_label(curr_label)
                 assigned_title = curr_title or assigned_label
-                used_captions.add(assigned_label)
+                # 双语文献中若同页/邻页原生声明含等效中文表号（如 表5 vs Table 5），统一升级为中文规范标签并合并较完整标题
+                if str(assigned_label).startswith('Table '):
+                    _ck_cur = canonicalize_table_label_key(assigned_label)
+                    if _ck_cur is not None:
+                        for _cand_p in [p_idx] + [cp for cp in caption_map if cp != p_idx and abs(cp - p_idx) <= 1]:
+                            _found_cn_cap = None
+                            for _cap in caption_map.get(_cand_p, []):
+                                if not str(_cap.get('label', '')).startswith('Table ') and canonicalize_table_label_key(_cap.get('label')) == _ck_cur:
+                                    _found_cn_cap = _cap
+                                    break
+                            if _found_cn_cap is not None:
+                                if is_chinese_doc or _cand_p == p_idx:
+                                    assigned_label = _found_cn_cap['label']
+                                    _cn_t = _found_cn_cap.get('title', '')
+                                    if _cn_t and (not assigned_title or assigned_title == curr_label or len(_cn_t) >= len(assigned_title)):
+                                        assigned_title = _cn_t
+                                break
+                _mark_caption_used(assigned_label)
                 df.attrs.pop('_label_is_fallback', None)
             # 2. 否则从本页精确绑定原生 text 层检测到的 caption
             elif p_idx in caption_map and caption_map[p_idx]:
                 caps = caption_map[p_idx]
-                if t_idx < len(caps) and caps[t_idx]['label'] not in used_captions:
+                if t_idx < len(caps) and not _is_caption_used(caps[t_idx]['label']):
                     cap = caps[t_idx]
                     assigned_label = cap['label']
                     assigned_title = cap['title']
-                    used_captions.add(assigned_label)
+                    _mark_caption_used(assigned_label)
                     df.attrs.pop('_label_is_fallback', None)
                 else:
                     for cap in caps:
-                        if cap['label'] not in used_captions:
+                        if not _is_caption_used(cap['label']):
                             assigned_label = cap['label']
                             assigned_title = cap['title']
-                            used_captions.add(assigned_label)
+                            _mark_caption_used(assigned_label)
                             df.attrs.pop('_label_is_fallback', None)
                             break
             elif curr_label and not curr_is_fb:
                 assigned_label = format_table_label(curr_label)
                 assigned_title = curr_title or assigned_label
-                used_captions.add(assigned_label)
+                _mark_caption_used(assigned_label)
 
             # 2.5 跨页续表自动关联继承：若本页无 caption 匹配且表格无独立表号，检查是否为前序表格的跨页续表
             if not assigned_label or df.attrs.get('is_continuation'):
-                # 寻找前一个已分配有效 label 的结果
                 for prev_r in reversed(all_results):
                     if prev_r is r:
                         continue
                     prev_p = prev_r.get('page_idx', 0)
                     prev_lbl = prev_r.get('label') or (prev_r.get('df') is not None and prev_r['df'].attrs.get('label'))
-                    if prev_p < p_idx and prev_lbl:
+                    prev_is_fb = bool(prev_r.get('df') is not None and prev_r['df'].attrs.get('_label_is_fallback'))
+                    if prev_p < p_idx and prev_lbl and (not prev_is_fb or df.attrs.get('is_continuation')):
                         prev_df_cols = prev_r['df'].shape[1] if prev_r.get('df') is not None else 0
                         is_marked_cont = bool(df.attrs.get('is_continuation'))
                         is_small_pair = (df.shape[0] < 6 and (prev_r.get('df') is None or prev_r['df'].shape[0] < 6)) and not is_marked_cont
@@ -3510,30 +3709,40 @@ def reconcile_table_captions(all_results: List[Dict[str, Any]], pdf_path: str) -
                         if (p_idx - prev_p <= 3) and cols_ok and not is_small_pair:
                             assigned_label = prev_lbl
                             assigned_title = f"{prev_lbl} (续)"
-                            is_fallback_label = False
                             break
 
-            # 3. 语种感知规范回退（中文文献用 表N，英文文献用 Table N）
-            if not assigned_label:
-                # 寻找未被使用的下一个合理序号
-                fallback_counter += 1
-                prefix = "表" if is_chinese_doc else "Table "
-                candidate_lbl = f"{prefix}{fallback_counter}"
-                while candidate_lbl in used_captions:
-                    fallback_counter += 1
-                    candidate_lbl = f"{prefix}{fallback_counter}"
-                assigned_label = candidate_lbl
-                assigned_title = curr_title or assigned_label
-                used_captions.add(assigned_label)
-                is_fallback_label = True
-
-            df.attrs['label'] = assigned_label
-            df.attrs['table_title'] = assigned_title
-            if is_fallback_label:
-                df.attrs['_label_is_fallback'] = True
-            else:
+            if assigned_label:
+                df.attrs['label'] = assigned_label
+                df.attrs['table_title'] = assigned_title
                 df.attrs.pop('_label_is_fallback', None)
-            r['label'] = assigned_label
+                r['label'] = assigned_label
+            else:
+                r['_needs_fallback_cap'] = True
+
+        # Pass 2: 仅对仍无真实表号的表格分配回退顺序号（跳过所有已占用及全文保留真实表号）
+        for r in all_results:
+            if not r.pop('_needs_fallback_cap', False):
+                continue
+            df = r.get('df')
+            if df is None:
+                continue
+            curr_title = df.attrs.get('table_title', '')
+            fallback_counter += 1
+            prefix = "表" if is_chinese_doc else "Table "
+            candidate_lbl = f"{prefix}{fallback_counter}"
+            while (
+                _is_caption_used(candidate_lbl)
+                or candidate_lbl in used_fallbacks
+                or candidate_lbl in reserved_doc_labels
+                or ((_ck_fb := canonicalize_table_label_key(candidate_lbl)) is not None and _ck_fb in reserved_canon_keys)
+            ):
+                fallback_counter += 1
+                candidate_lbl = f"{prefix}{fallback_counter}"
+            used_fallbacks.add(candidate_lbl)
+            df.attrs['label'] = candidate_lbl
+            df.attrs['table_title'] = curr_title or candidate_lbl
+            df.attrs['_label_is_fallback'] = True
+            r['label'] = candidate_lbl
 
     except Exception as e:
         print(f"[Caption Reconciliation Error] {e}")
@@ -3943,7 +4152,10 @@ def verify_and_rescue_table_with_agent(df: pd.DataFrame, pdf_path: str, page_idx
         or os.getenv("AGENT_BRIDGE_WAIT")
         or os.getenv("AGENT_BRIDGE_ENABLED", "").strip().lower() in ("1", "true", "yes")
     )
-    _is_tty = bool(sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty())
+    _is_tty = bool(
+        sys.stdin is not None and hasattr(sys.stdin, "isatty") and sys.stdin.isatty()
+        and sys.stdout is not None and hasattr(sys.stdout, "isatty") and sys.stdout.isatty()
+    )
     _allow_agent_bridge = (not _bridge_disabled) and (_bridge_explicit or _is_tty)
 
     if not _allow_agent_bridge and not (os.getenv("LLM_TABLE_REASONER_ENABLED") or df.attrs.get('enable_llm')):
@@ -4341,13 +4553,26 @@ def extract_via_paddleocr_crops(
                             break
                         job_outputs.append(_process_single_crop(jb))
                 else:
+                    from concurrent.futures import as_completed as _as_completed
                     futs = [first_fut] + [pool.submit(_process_single_crop, jb) for jb in prepared_jobs[1:]]
-                    for fut in futs:
-                        wait_s = max(0.05, _rem_crops_budget())
-                        try:
-                            job_outputs.append(fut.result(timeout=wait_s))
-                        except Exception:
-                            _crops_budget_hit = True
+                    fut_to_pos = {fut: idx for idx, fut in enumerate(futs)}
+                    ordered_slots = {}
+                    try:
+                        for fut in _as_completed(futs, timeout=max(0.05, _rem_crops_budget())):
+                            try:
+                                ordered_slots[fut_to_pos[fut]] = fut.result(timeout=0.05)
+                            except Exception:
+                                _crops_budget_hit = True
+                    except Exception:
+                        _crops_budget_hit = True
+                    for idx, fut in enumerate(futs):
+                        if idx not in ordered_slots and fut.done():
+                            try:
+                                ordered_slots[idx] = fut.result(timeout=0.01)
+                            except Exception:
+                                pass
+                    for idx in sorted(ordered_slots):
+                        job_outputs.append(ordered_slots[idx])
             finally:
                 try:
                     pool.shutdown(wait=not _crops_budget_hit, cancel_futures=_crops_budget_hit)
@@ -4487,8 +4712,37 @@ def _should_replace_with_ocr(nat_item, ocr_item) -> bool:
         return False
 
 
-    # 识别原生表格中是否存在明确的污染、表头重复、元数据混入或低质量判定
+    # 识别原生表格中是否存在明确的字体坏损/私有编码乱码、污染、表头重复、元数据混入或低质量判定
+    def _df_font_corruption_count(d):
+        if d is None or getattr(d, 'empty', True):
+            return 0, 0
+        _txt = " ".join(
+            [str(c) for c in getattr(d, 'columns', [])]
+            + [str(v) for v in d.values.flatten() if v is not None]
+        )
+        _pua = len(re.findall(r'[\uf000-\uf8ff\ufffd]', _txt))
+        _c0 = len(re.findall(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', _txt))
+        _cnt = _pua + (_c0 if _c0 >= 2 else 0)
+        return _cnt, len(_txt)
+
+    _n_corrupt_cnt, _n_txt_len = _df_font_corruption_count(df_n)
+    _o_corrupt_cnt, _o_txt_len = _df_font_corruption_count(df_o)
+    _n_ascii_garbled = is_font_garbled_dataframe(df_n)
+    _o_ascii_garbled = is_font_garbled_dataframe(df_o)
+    is_n_font_corrupted = (
+        (_n_corrupt_cnt >= 2)
+        or (_n_txt_len > 0 and (_n_corrupt_cnt / _n_txt_len) >= 0.02)
+        or (_n_ascii_garbled and not _o_ascii_garbled)
+    )
+    is_o_font_corrupted = (
+        (_o_corrupt_cnt >= 2)
+        or (_o_txt_len > 0 and (_o_corrupt_cnt / _o_txt_len) >= 0.02)
+        or _o_ascii_garbled
+    )
+
     is_n_low_quality = is_table_low_quality(df_n)
+    if is_n_font_corrupted and not is_o_font_corrupted and (_n_ascii_garbled or not (_o_corrupt_cnt >= _n_corrupt_cnt)):
+        is_n_low_quality = True
     if isinstance(nat_item, dict):
         if nat_item.get('low_quality') or nat_item.get('is_contaminated') or (nat_item.get('confidence', 1.0) < 0.6):
             is_n_low_quality = True
@@ -4499,6 +4753,14 @@ def _should_replace_with_ocr(nat_item, ocr_item) -> bool:
     clean_n = df_n.iloc[[i for i in range(df_n.shape[0]) if i not in garbage_row_indices]] if garbage_row_indices else df_n
     if len(clean_n) == 0:
         return not is_table_low_quality(df_o)
+
+    # 若原生表格存在字体映射损坏（\ufffd / PUA / C0 控制字符 / ASCII 移位乱码，而 OCR 干净无乱码），
+    # 损坏的原生串与清洁 OCR 串必然无法字面匹配，应跳过字面样本重合拦截，直接允许合格清洁 OCR 修复替换
+    if is_n_font_corrupted and not is_o_font_corrupted and not is_table_low_quality(df_o):
+        _o_cells_tmp = sum(1 for v in df_o.values.flatten() if v is not None and str(v).strip() not in ('', 'nan', 'none'))
+        _n_cells_tmp = sum(1 for v in clean_n.values.flatten() if v is not None and str(v).strip() not in ('', 'nan', 'none'))
+        if _o_cells_tmp >= max(2, int(0.6 * _n_cells_tmp)):
+            return True
 
     # 若原生表为单列破碎表 (clean_n.shape[1] == 1)，而 OCR 提取出结构完整的有效多列表格 (>= 2 列)，允许 OCR 修复替换
     if clean_n.shape[1] == 1 and df_o.shape[1] >= 2 and not is_table_low_quality(df_o):
@@ -4757,6 +5019,30 @@ def reconcile_native_and_ocr_tables(
             lbl = item.get('label')
         return str(lbl).strip() if lbl else ""
 
+    def _sync_bilingual_label_from_native(ocr_item, nat_item):
+        if not isinstance(ocr_item, dict) or not isinstance(nat_item, dict):
+            return
+        o_df = ocr_item.get('df')
+        n_df = nat_item.get('df')
+        if o_df is None or n_df is None or not hasattr(o_df, 'attrs') or not hasattr(n_df, 'attrs'):
+            return
+        if n_df.attrs.get('_label_is_fallback'):
+            return
+        n_lbl = n_df.attrs.get('label') or nat_item.get('label')
+        o_lbl = o_df.attrs.get('label') or ocr_item.get('label')
+        if n_lbl and (
+            not o_lbl
+            or o_df.attrs.get('_label_is_fallback')
+            or (str(o_lbl).startswith('Table ') and not str(n_lbl).startswith('Table ') and table_labels_equivalent(n_lbl, o_lbl))
+        ):
+            o_df.attrs['label'] = n_lbl
+            o_df.attrs.pop('_label_is_fallback', None)
+            ocr_item['label'] = n_lbl
+        n_title = str(n_df.attrs.get('table_title') or '')
+        o_title = str(o_df.attrs.get('table_title') or '')
+        if n_title and (not o_title or o_title == o_lbl or (not re.search(r'[\u4e00-\u9fff]', o_title) and re.search(r'[\u4e00-\u9fff]', n_title))):
+            o_df.attrs['table_title'] = n_title
+
     for p in ocr_candidate_pages:
         p_nat = [r for r in native_results if r.get('page_idx') == p]
         p_ocr = [r for r in ocr_results if r.get('page_idx') == p or (r.get('covered_pages') and p in r['covered_pages'])]
@@ -4777,7 +5063,7 @@ def reconcile_native_and_ocr_tables(
         matched_nat_indices = set()
         matched_ocr_indices = set()
 
-        # 1. 表号标签精确匹配
+        # 1. 表号标签精确匹配（含中英文等效表号 Table N <-> 表N）
         for i_ocr, ocr_item in enumerate(p_ocr):
             ocr_lbl = _safe_label(ocr_item)
             if not ocr_lbl:
@@ -4789,11 +5075,12 @@ def reconcile_native_and_ocr_tables(
                 if i_nat in matched_nat_indices:
                     continue
                 nat_lbl = _safe_label(nat_item)
-                if nat_lbl and format_table_label(nat_lbl) == fmt_ocr:
+                if nat_lbl and table_labels_equivalent(nat_lbl, fmt_ocr):
                     matched_nat_indices.add(i_nat)
                     matched_ocr_indices.add(i_ocr)
                     handled_ocr_ids.add(id(ocr_item))
                     if _should_replace_with_ocr(nat_item, ocr_item):
+                        _sync_bilingual_label_from_native(ocr_item, nat_item)
                         _append_ocr_safely(ocr_item)
                         logs.append(f"  Page {p+1}: 表号 [{fmt_ocr}] 原生版本被更优的 OCR 版本精准替换")
                     else:
@@ -4816,10 +5103,10 @@ def reconcile_native_and_ocr_tables(
             for i_nat, nat_item in enumerate(p_nat):
                 if i_nat in matched_nat_indices:
                     continue
-                # 排除明确的表号冲突 (如 Table 1 与 Table 2 互相独立)
+                # 排除明确的表号冲突 (如 Table 1 与 Table 2 互相独立；Table 5 与 表5 等价)
                 nat_lbl = _safe_label(nat_item)
                 fmt_nat = format_table_label(nat_lbl) if nat_lbl else None
-                if fmt_nat and fmt_ocr and fmt_nat != fmt_ocr:
+                if fmt_nat and fmt_ocr and not table_labels_equivalent(fmt_nat, fmt_ocr):
                     continue
 
                 b_nat = nat_item.get('pdf_bbox') or nat_item.get('bbox')
@@ -4836,6 +5123,7 @@ def reconcile_native_and_ocr_tables(
                 handled_ocr_ids.add(id(ocr_item))
                 nat_item = p_nat[best_nat_idx]
                 if _should_replace_with_ocr(nat_item, ocr_item):
+                    _sync_bilingual_label_from_native(ocr_item, nat_item)
                     _append_ocr_safely(ocr_item)
                     logs.append(f"  Page {p+1}: 空间重叠 (IoM={best_iom:.2f}) 原生表格被更优的 OCR 版本精准替换")
                 else:
@@ -4862,10 +5150,10 @@ def reconcile_native_and_ocr_tables(
                 if df_nat is None or df_nat.empty:
                     continue
 
-                # 排除明确的表号冲突 (如 Table 1 与 Table 2 互相独立)
+                # 排除明确的表号冲突 (如 Table 1 与 Table 2 互相独立；Table 5 与 表5 等价)
                 nat_lbl = _safe_label(nat_item)
                 fmt_nat = format_table_label(nat_lbl) if nat_lbl else None
-                if fmt_nat and fmt_ocr and fmt_nat != fmt_ocr:
+                if fmt_nat and fmt_ocr and not table_labels_equivalent(fmt_nat, fmt_ocr):
                     continue
 
                 # 排除空间完全分离 (若两者均包含 bbox 且无实质重叠)
@@ -5314,7 +5602,8 @@ def _do_extract_tables_from_pdf(
             logs.append(f"  [{engine_name}] 本地管线剩余预算不足 (剩余 {rem:.1f}s)，跳过")
             return []
         eng_timeout = min(float(max_timeout_s), max(0.0, rem - eff_reserve))
-        if eng_timeout < _min_eng_s:
+        min_needed = min(1.0, _pdf_budget_s * 0.05) if eff_reserve < _vote_reserve else _min_eng_s
+        if eng_timeout < min_needed:
             logs.append(f"  [{engine_name}] 本地管线可用单引擎预算不足 ({eng_timeout:.1f}s)，跳过")
             return []
         return _run_engine_with_timeout(fn, eng_timeout, engine_name, logs, cancel_event=cancel_event)
@@ -5439,7 +5728,8 @@ def _do_extract_tables_from_pdf(
             curr_is_fb = bool(df_it.attrs.get('_label_is_fallback'))
             if curr_lbl and not curr_is_fb and TABLE_LABEL_RE.match(str(curr_lbl).strip()):
                 norm_lbl = format_table_label(str(curr_lbl)) or str(curr_lbl).strip()
-                used_labels_per_page.setdefault(p_i, set()).add(norm_lbl)
+                ck_n = canonicalize_table_label_key(norm_lbl)
+                used_labels_per_page.setdefault(p_i, set()).add(f"{ck_n[0]}:{ck_n[1]}" if ck_n else norm_lbl.lower())
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -5458,14 +5748,16 @@ def _do_extract_tables_from_pdf(
             matched_fast = False
             for decl in decls_p:
                 d_lbl = format_table_label(decl.get('label', '')) or decl.get('label', '')
-                if not d_lbl or d_lbl in used_p:
+                ck_d = canonicalize_table_label_key(d_lbl) if d_lbl else None
+                d_key = f"{ck_d[0]}:{ck_d[1]}" if ck_d else (d_lbl.lower() if d_lbl else '')
+                if not d_lbl or d_key in used_p:
                     continue
                 d_title = decl.get('title') or d_lbl
                 df_it.attrs['label'] = d_lbl
                 df_it.attrs['table_title'] = d_title
                 df_it.attrs.pop('_label_is_fallback', None)
                 item['label'] = d_lbl
-                used_p.add(d_lbl)
+                used_p.add(d_key)
                 matched_fast = True
                 break
             if not matched_fast:
@@ -5475,12 +5767,14 @@ def _do_extract_tables_from_pdf(
                     used_back = used_labels_per_page.setdefault(back_p, set())
                     for decl in reversed(back_decls):
                         d_lbl = format_table_label(decl.get('label', '')) or decl.get('label', '')
-                        if d_lbl and d_lbl not in used_back:
+                        ck_d = canonicalize_table_label_key(d_lbl) if d_lbl else None
+                        d_key = f"{ck_d[0]}:{ck_d[1]}" if ck_d else (d_lbl.lower() if d_lbl else '')
+                        if d_lbl and d_key not in used_back:
                             df_it.attrs['label'] = d_lbl
                             df_it.attrs['table_title'] = decl.get('title') or d_lbl
                             df_it.attrs.pop('_label_is_fallback', None)
                             item['label'] = d_lbl
-                            used_back.add(d_lbl)
+                            used_back.add(d_key)
                             matched_fast = True
                             break
                     if matched_fast:
@@ -5963,6 +6257,7 @@ def _do_extract_tables_from_pdf(
                         ocr_results = extract_via_ocr(pdf_path, pages=scan_pages_opt)
                 else:
                     ocr_results = extract_via_ocr(pdf_path, pages=scan_pages_opt)
+            ocr_results = [r for r in (ocr_results or []) if not _is_table_low_quality_after_clean(r)]
             all_results.extend(ocr_results)
             logs.append(f"  OCR 提取到 {len(ocr_results)} 个表格")
         
@@ -6058,6 +6353,7 @@ def _do_extract_tables_from_pdf(
                         ocr_results = docling_results
                 except Exception as e_d:
                     logs.append(f"  Docling 离线备用异常: {e_d}")
+        ocr_results = [r for r in (ocr_results or []) if not _is_table_low_quality_after_clean(r)]
         all_results.extend(ocr_results)
         logs.append(f"  OCR 提取到 {len(ocr_results)} 个表格")
     else:
@@ -6233,7 +6529,15 @@ def _do_extract_tables_from_pdf(
                         page_desc = [p + 1 for p in mineru_pages] if mineru_pages else "all"
                         logs.append(f"  调用 MinerU 官方高保真结构化主抽取 (页码: {page_desc})")
                         try:
-                            _m_avail = max(0.5, min(90.0, _rem_budget() * 0.6, max(0.5, _rem_budget() - _vote_reserve)))
+                            _native_fb_reserve = (
+                                min(24.0, _pdf_budget_s * 0.20)
+                                if (not inspector_tables and not valid_struct_tables)
+                                else _vote_reserve
+                            )
+                            _m_avail = max(
+                                0.5,
+                                min(75.0, _rem_budget() * 0.6, max(0.5, _rem_budget() - _native_fb_reserve)),
+                            )
                             m_timeout = max(1, int(_m_avail)) if _m_avail >= 1.0 else _m_avail
                             try:
                                 mineru_dfs = ocr_client.call_mineru_structured_api(
@@ -6402,9 +6706,9 @@ def _do_extract_tables_from_pdf(
                                     sim_cm = 0.0
 
                             if m_p == c_p:
-                                if c_fmt_v and m_fmt_v and c_fmt_v != m_fmt_v:
+                                if c_fmt_v and m_fmt_v and not table_labels_equivalent(c_fmt_v, m_fmt_v):
                                     continue
-                                same_lbl = bool(c_fmt_v and m_fmt_v and c_fmt_v == m_fmt_v)
+                                same_lbl = bool(c_fmt_v and m_fmt_v and table_labels_equivalent(c_fmt_v, m_fmt_v))
                                 if same_lbl:
                                     is_covered = True
                                 elif c_box and m_box:
@@ -6416,6 +6720,7 @@ def _do_extract_tables_from_pdf(
                                 if not is_covered and c_df is not None and m_df is not None:
                                     m_bad = (
                                         _is_sideways_garbled_candidate(m_item, pdf_doc=supp_pdf_doc)
+                                        or _is_font_garbled_candidate(m_item, pdf_doc=supp_pdf_doc)
                                         or (not getattr(m_df, 'empty', True) and _is_upside_down_header_table(m_df))
                                     )
                                     cov_cm, n_cm = _atomic_token_containment(c_df, m_df, allow_reversed=True)
@@ -6427,7 +6732,7 @@ def _do_extract_tables_from_pdf(
                                 # Cross-page duplicate guard for subset mineru_pages mis-indexing when MinerU lacked an explicit caption label
                                 if sim_cm >= 0.90 and (
                                     (not mineru_from_cache and mineru_pages and not m_fmt)
-                                    or (c_fmt and m_fmt and c_fmt == m_fmt)
+                                    or (c_fmt and m_fmt and table_labels_equivalent(c_fmt, m_fmt))
                                 ):
                                     is_covered = True
                                     if (
@@ -6442,18 +6747,36 @@ def _do_extract_tables_from_pdf(
 
                             if is_covered:
                                 if m_df is not None and hasattr(m_df, 'attrs'):
-                                    if c_lbl and not c_is_fb and (not m_df.attrs.get('label') or m_is_fb):
+                                    cur_m_lbl = m_df.attrs.get('label')
+                                    if c_lbl and not c_is_fb and (
+                                        not cur_m_lbl
+                                        or m_is_fb
+                                        or (
+                                            str(cur_m_lbl).startswith('Table ')
+                                            and not str(c_lbl).startswith('Table ')
+                                            and table_labels_equivalent(cur_m_lbl, c_lbl)
+                                        )
+                                    ):
                                         m_df.attrs['label'] = c_lbl
                                         m_df.attrs.pop('_label_is_fallback', None)
                                         m_item['label'] = c_lbl
-                                    elif not m_df.attrs.get('label') and c_lbl:
+                                    elif not cur_m_lbl and c_lbl:
                                         m_df.attrs['label'] = c_lbl
                                         m_item['label'] = c_lbl
                                         if c_is_fb:
                                             m_df.attrs['_label_is_fallback'] = True
-                                    if (not m_df.attrs.get('table_title') or m_is_fb) and c_title and not c_is_fb:
+                                    cur_m_title = str(m_df.attrs.get('table_title') or '')
+                                    if (not cur_m_title or m_is_fb) and c_title and not c_is_fb:
                                         m_df.attrs['table_title'] = c_title
-                                    elif not m_df.attrs.get('table_title') and c_title:
+                                    elif (
+                                        c_title
+                                        and not c_is_fb
+                                        and not str(c_lbl or '').startswith('Table ')
+                                        and str(m_df.attrs.get('label') or '') == str(c_lbl or '')
+                                        and not TABLE_LABEL_RE.match(cur_m_title.strip())
+                                    ):
+                                        m_df.attrs['table_title'] = c_title
+                                    elif not cur_m_title and c_title:
                                         m_df.attrs['table_title'] = c_title
                                 break
                         if not is_covered:
@@ -6577,7 +6900,12 @@ def _do_extract_tables_from_pdf(
             )
             if primary_succeeded else []
         )
-        if (not primary_succeeded or step3_uncovered_pages) and not _budget_exhausted(reserve=_step2_entry_reserve):
+        _eff_step2_entry_reserve = (
+            min(1.5, _pdf_budget_s * 0.05)
+            if (not all_results and not inspector_tables and not valid_struct_tables)
+            else _step2_entry_reserve
+        )
+        if (not primary_succeeded or step3_uncovered_pages) and not _budget_exhausted(reserve=_eff_step2_entry_reserve):
             is_partial_step3 = bool(primary_succeeded and step3_uncovered_pages)
             step3_pages = step3_uncovered_pages if is_partial_step3 else native_target_pages
             step3_page_set = set(step3_pages) if step3_pages is not None else None
@@ -6624,15 +6952,20 @@ def _do_extract_tables_from_pdf(
             if structure_results:
                 logs.append(f"  Tagged PDF 结构树提取到 {len(structure_results)} 个语义表格 (pdf_inspector_structure)")
 
+            _light_reserve = (
+                min(1.5, _pdf_budget_s * 0.05)
+                if (not all_results and not inspector_step3 and not structure_results)
+                else _vote_reserve
+            )
             ft_results = _run_step2_engine(
                 lambda: extract_via_find_tables(pdf_path, pages=step3_pages),
-                20.0, "find_tables", reserve=_vote_reserve,
+                20.0, "find_tables", reserve=_light_reserve,
             )
             if ft_results:
                 _checkpoint_results(ft_results)
             plumber_results = _run_step2_engine(
                 lambda: extract_via_pdfplumber(pdf_path, pages=step3_pages),
-                25.0, "pdfplumber", reserve=_vote_reserve,
+                25.0, "pdfplumber", reserve=_light_reserve,
             )
             if plumber_results:
                 _checkpoint_results(plumber_results)
@@ -6666,9 +6999,14 @@ def _do_extract_tables_from_pdf(
                     lambda: extract_via_gmft(pdf_path, pages=step3_pages),
                     30.0, "GMFT", reserve=_heavy_eng_reserve,
                 )
+            _light_reserve_after = (
+                min(1.5, _pdf_budget_s * 0.05)
+                if (not all_results and not inspector_step3 and not structure_results and not ft_results and not plumber_results and not camelot_results and not img2table_results and not gmft_results)
+                else _vote_reserve
+            )
             pymupdf4llm_results = _run_step2_engine(
                 lambda: extract_via_pymupdf4llm(pdf_path, pages=step3_pages),
-                20.0, "PyMuPDF4LLM", reserve=_vote_reserve,
+                20.0, "PyMuPDF4LLM", reserve=_light_reserve_after,
             )
             if pymupdf4llm_results:
                 logs.append(f"  PyMuPDF4LLM 提取到 {len(pymupdf4llm_results)} 个表格 (LLM-ready Markdown)")
@@ -6681,9 +7019,14 @@ def _do_extract_tables_from_pdf(
                 )
             if rapid_table_results:
                 logs.append(f"  RapidTable 提取到 {len(rapid_table_results)} 个表格 (ONNX 结构识别)")
+            _align_reserve = (
+                min(1.5, _pdf_budget_s * 0.05)
+                if (_light_reserve_after < _vote_reserve and not pymupdf4llm_results and not rapid_table_results)
+                else _vote_reserve
+            )
             align_results = _run_step2_engine(
                 lambda: extract_via_text_alignment(pdf_path, pages=step3_pages),
-                20.0, "text_alignment", reserve=_vote_reserve,
+                20.0, "text_alignment", reserve=_align_reserve,
             )
 
             # 多方投票融合
@@ -6797,6 +7140,15 @@ def _do_extract_tables_from_pdf(
                 f"跳过额外引擎并优雅保留已采集的 {len(all_results)} 个表格"
             )
 
+        def _canon_lbl_str(raw_lbl: Any) -> str:
+            s = str(raw_lbl or '').strip()
+            if not s:
+                return ''
+            ck = canonicalize_table_label_key(s)
+            if ck is not None:
+                return f"{ck[0]}:{ck[1]}"
+            return (format_table_label(s) or s).strip().lower()
+
         def _unique_valid_page_tables(p, results):
             unique = []
             for result in results:
@@ -6804,7 +7156,7 @@ def _do_extract_tables_from_pdf(
                     continue
                 df = result.get('df')
                 raw_label = str(result.get('label') or df.attrs.get('label') or '')
-                label = (format_table_label(raw_label) or raw_label).strip().lower()
+                label = _canon_lbl_str(raw_label)
                 box = result.get('pdf_bbox') or df.attrs.get('pdf_bbox') or result.get('bbox') or df.attrs.get('bbox')
                 fmt = 'points' if (result.get('pdf_bbox') or df.attrs.get('pdf_bbox')) else df.attrs.get('bbox_format')
                 duplicate = False
@@ -6836,7 +7188,7 @@ def _do_extract_tables_from_pdf(
             labels = {label for _, label, _, _ in unique if label}
             unlabeled_cnt = sum(1 for _, label, _, _ in unique if not label)
             declared_labels = [
-                (format_table_label(str(d['label'])) or str(d['label'])).strip().lower()
+                _canon_lbl_str(d['label'])
                 for d in decls if d.get('label')
             ]
             missing_declared = [dl for dl in declared_labels if dl not in labels]
@@ -7645,7 +7997,7 @@ def _extract_page_via_text_alignment(doc, page_idx: int, pdf_path: str) -> List[
             )
         except Exception:
             pos_df = None
-        if pos_df is not None and not pos_df.empty and pos_df.shape[0] >= 1 and pos_df.shape[1] >= 2 and not is_table_low_quality(pos_df):
+        if pos_df is not None and not pos_df.empty and pos_df.shape[0] >= 1 and pos_df.shape[1] >= 2 and not is_table_low_quality(pos_df) and not is_metadata_table(pos_df):
             if rot != 0:
                 bbox = [0.0, page_h * 0.05, page_w, page_h * 0.95]
             else:
@@ -7707,7 +8059,7 @@ def _extract_page_via_text_alignment(doc, page_idx: int, pdf_path: str) -> List[
                         table_rows.append(cells)
                 if len(table_rows) >= 2:
                     pos_df = pd.DataFrame(table_rows[1:], columns=make_unique_columns(table_rows[0]))
-                    if pos_df is not None and not pos_df.empty and pos_df.shape[0] >= 1 and pos_df.shape[1] >= 2 and not is_table_low_quality(pos_df):
+                    if pos_df is not None and not pos_df.empty and pos_df.shape[0] >= 1 and pos_df.shape[1] >= 2 and not is_table_low_quality(pos_df) and not is_metadata_table(pos_df):
                         pos_df.attrs['extractor'] = 'text_alignment'
                         pos_df.attrs['source'] = 'text_alignment'
                         pos_df.attrs['page_idx'] = page_idx

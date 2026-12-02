@@ -79,7 +79,8 @@ class TestAuditOct15Fixes(unittest.TestCase):
                 results, logs = pte._do_extract_tables_from_pdf(pdf_path)
 
                 # Page 0 rescue must NOT starve page 1 from running crops
-                crops_mock.assert_called_once_with(pdf_path, [1])
+                crops_mock.assert_called_once()
+                self.assertEqual(crops_mock.call_args.args, (pdf_path, [1]))
                 result_pages = sorted(r['page_idx'] for r in results)
                 self.assertEqual(result_pages, [0, 1])
 

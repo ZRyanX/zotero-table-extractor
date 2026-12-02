@@ -38,7 +38,7 @@ if script_dir not in sys.path:
 import pdf_table_extractor as pte
 from table_validator import scan_pdf_table_declarations, validate_native_table_dataframe
 from excel_export import save_tables_to_excel, TABLE_LABEL_RE, format_table_label, make_safe_filename
-from common import is_metadata_table, is_supplementary, is_table_low_quality
+from common import is_metadata_table, is_supplementary, is_table_low_quality, is_valid_xlsx_filename
 
 DB_PATH = get_targeted_audit_db_path()
 OUTPUT_BASE_DIR = get_paper_tables_dir()
@@ -95,7 +95,7 @@ def get_target_paper_list() -> List[str]:
     # 2. Check existing directories in paper_tables with .xlsx files
     for d in glob.glob(os.path.join(OUTPUT_BASE_DIR, "*")):
         if os.path.isdir(d):
-            xlsx_files = glob.glob(os.path.join(d, "*.xlsx"))
+            xlsx_files = [p for p in glob.glob(os.path.join(d, "*.xlsx")) if is_valid_xlsx_filename(p)]
             if xlsx_files:
                 base_name = os.path.basename(d)
                 # Find matching pdf in storage
@@ -244,7 +244,7 @@ def inspect_targeted_paper(pdf_path: str) -> Dict[str, Any]:
                 declared_labels.append(format_table_label(cap["label"]))
 
     # 2. Check or perform extraction
-    xlsx_files = sorted(glob.glob(os.path.join(out_dir, "*.xlsx")))
+    xlsx_files = sorted(p for p in glob.glob(os.path.join(out_dir, "*.xlsx")) if is_valid_xlsx_filename(p))
     manifest_path = os.path.join(out_dir, "table_captions.txt")
     
     if not os.path.exists(out_dir) or not os.path.exists(manifest_path) or (len(declared_labels) > 0 and len(xlsx_files) == 0):
@@ -252,7 +252,7 @@ def inspect_targeted_paper(pdf_path: str) -> Dict[str, Any]:
             results, logs = pte.extract_tables_from_pdf(pdf_path)
             dfs = [r["df"] for r in results]
             save_tables_to_excel(dfs, out_dir, single_file=False)
-            xlsx_files = sorted(glob.glob(os.path.join(out_dir, "*.xlsx")))
+            xlsx_files = sorted(p for p in glob.glob(os.path.join(out_dir, "*.xlsx")) if is_valid_xlsx_filename(p))
         except Exception as e:
             doc.close()
             return {

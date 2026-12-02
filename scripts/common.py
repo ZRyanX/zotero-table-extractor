@@ -1160,12 +1160,30 @@ _ROMAN_NUMERAL_MAP = {
 }
 
 
+_STRICT_ROMAN_LABEL_RE = re.compile(
+    r'^(?=[mdclxvi])m*(?:c[md]|d?c{0,3})(?:x[cl]|l?x{0,3})(?:i[xv]|v?i{0,3})$',
+    re.IGNORECASE,
+)
+
+
 def _normalize_roman_key(num_str: str) -> str:
     """将纯罗马数字表号 (如 'ii', 'iv', 'xii') 映射为阿拉伯数字字符串，用于跨格式表号匹配。"""
     s = (num_str or "").strip().lower()
     if s in _ROMAN_NUMERAL_MAP:
         return str(_ROMAN_NUMERAL_MAP[s])
     return s
+
+
+def _is_valid_canon_num_key(num: str) -> bool:
+    if not num:
+        return False
+    if _STRICT_ROMAN_LABEL_RE.match(num):
+        return num.lower() in _ROMAN_NUMERAL_MAP
+    return bool(re.match(
+        r'^(?:\d+(?:[\.\-_]\d+)*(?:[a-z]|\([a-z0-9]+\)|（[a-z0-9]+）)?|[a-z][\.\-_]?\d+(?:[\.\-_]\d+)*|[a-z](?:\([a-z0-9]+\))?)$',
+        num,
+        re.IGNORECASE,
+    ))
 
 
 def canonicalize_table_label_key(raw_label: str) -> Optional[Tuple[str, str]]:
@@ -1190,7 +1208,9 @@ def canonicalize_table_label_key(raw_label: str) -> Optional[Tuple[str, str]]:
     )
     if m_supp:
         num = _normalize_roman_key(re.sub(r'\s+', '', m_supp.group(1)).lower())
-        return ('supp', num)
+        if _is_valid_canon_num_key(num):
+            return ('supp', num)
+        return None
 
     m_app = re.match(
         r'^(?:Appendix\s+Table\s+A?|Table\s+A|附录表\s*A?)(.+)$',
@@ -1199,7 +1219,9 @@ def canonicalize_table_label_key(raw_label: str) -> Optional[Tuple[str, str]]:
     )
     if m_app:
         num = _normalize_roman_key(re.sub(r'\s+', '', m_app.group(1)).lower())
-        return ('app', num)
+        if _is_valid_canon_num_key(num):
+            return ('app', num)
+        return None
 
     m_ext = re.match(
         r'^(?:Extended\s+Data\s+Table\s+E?|Table\s+E)(.+)$',
@@ -1208,14 +1230,38 @@ def canonicalize_table_label_key(raw_label: str) -> Optional[Tuple[str, str]]:
     )
     if m_ext:
         num = _normalize_roman_key(re.sub(r'\s+', '', m_ext.group(1)).lower())
-        return ('ext', num)
+        if _is_valid_canon_num_key(num):
+            return ('ext', num)
+        return None
 
     m_main = re.match(r'^(?:Table\s+|表\s*)(.+)$', s, re.IGNORECASE)
     if m_main:
         num = _normalize_roman_key(re.sub(r'\s+', '', m_main.group(1)).lower())
-        return ('main', num)
+        if _is_valid_canon_num_key(num):
+            return ('main', num)
 
     return None
+
+
+def table_labels_equivalent(label1: Optional[str], label2: Optional[str]) -> bool:
+    """Return True if two table labels refer to the same canonical table (including bilingual Table N vs 表N)."""
+    if not label1 or not label2:
+        return False
+    f1 = format_table_label(str(label1))
+    f2 = format_table_label(str(label2))
+    if not f1 or not f2:
+        return False
+    k1 = canonicalize_table_label_key(f1)
+    k2 = canonicalize_table_label_key(f2)
+    if k1 is not None and k2 is not None:
+        return k1 == k2
+    return f1.lower() == f2.lower()
+
+
+_FULLWIDTH_LABEL_TRANS = str.maketrans(
+    '０１２３４５６７８９ＡＢＣＤＥＦＧＨＩＪＫＬＭＮＯＰＱＲＳＴＵＶＷＸＹＺａｂｃｄｅｆｇｈｉｊｋｌｍｎｏｐｑｒｓｔｕｖｗｘｙｚ',
+    '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz',
+)
 
 
 def format_table_label(raw_label: str) -> str:
@@ -1225,8 +1271,7 @@ def format_table_label(raw_label: str) -> str:
     """
     if not raw_label:
         return ""
-    trans_fw = str.maketrans('０１２３４５６７８９', '0123456789')
-    s = raw_label.strip().replace('\xa0', ' ').replace('\u3000', ' ').translate(trans_fw)
+    s = raw_label.strip().replace('\xa0', ' ').replace('\u3000', ' ').translate(_FULLWIDTH_LABEL_TRANS)
     # 折叠小型大写字母导致的拆字空格（如 GeoScienceWorld/Silverchair 的 "T ABLE 1" / "T A B L E 2"）
     s = re.sub(r'(?<![A-Za-z])T\s*A\s*B\s*L\s*E(?![A-Za-z])', 'Table', s, flags=re.IGNORECASE)
     s = re.sub(r'(?<![A-Za-z])T\s*A\s*B\s*\.(?![A-Za-z])', 'Tab.', s, flags=re.IGNORECASE)
@@ -1293,19 +1338,449 @@ def make_unique_columns(cols: list) -> list:
 # 表格过滤
 # ---------------------------------------------------------------------------
 
+def _normalize_meta_text(val: object) -> str:
+    """Normalize fullwidth ASCII/punctuation and special hyphens for metadata/prose detection."""
+    if val is None:
+        return ""
+    import unicodedata as _ud
+    s = _ud.normalize('NFKC', str(val))
+    return s.replace('\u2043', '-').replace('\u2010', '-').replace('\u2011', '-').replace('\u2013', '-').replace('\u2014', '-').strip()
+
+
+_SQUEEZED_NUM_PAT = re.compile(r'(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_])')
+_SQUEEZED_TOK_NUM_RE = re.compile(r'^[<>≤≥±~]?[-+]?\d+(?:\.\d+)?[%‰]?$')
+_SQUEEZED_DATUM_JOIN_RE = re.compile(
+    r'([-+]?\d+(?:\.\d+)?)\s*(?:±|\+/-|[~～–—]|to|至|×)\s*[-+]?\d+(?:\.\d+)?',
+    re.IGNORECASE,
+)
+_SQUEEZED_SPACE_DASH_RE = re.compile(r'([-+]?\d+(?:\.\d+)?)\s+-\s+[-+]?\d+(?:\.\d+)?')
+
+
+def _strip_single_datum_parens(text: str) -> str:
+    """Remove parenthetical citations, counts, units, or single-interval annotations before squeeze check."""
+    def _repl(m):
+        inner = m.group(1)
+        inner_c = _SQUEEZED_DATUM_JOIN_RE.sub(r'\1', _SQUEEZED_SPACE_DASH_RE.sub(r'\1', inner))
+        inner_toks = [t.strip(',;[]') for t in inner_c.split()]
+        num_cnt = sum(1 for t in inner_toks if _SQUEEZED_TOK_NUM_RE.match(t))
+        if num_cnt <= 1 or re.search(r'(?:et\s+al\.?|(?:19|20)\d{2}[a-z]?|n\s*=)', inner, re.IGNORECASE):
+            return ' '
+        return m.group(0)
+    return re.sub(r'\(([^()]{1,60})\)', _repl, text)
+
+
+def _collapse_single_datum_expressions(nv: str) -> str:
+    s = re.sub(r'(?:^|(?<=[\s/(]))([-+])\s+(?=\d)', r'\1', nv)
+    s = _strip_single_datum_parens(s)
+    s = _SQUEEZED_SPACE_DASH_RE.sub(r'\1', s)
+    s = _SQUEEZED_DATUM_JOIN_RE.sub(r'\1', s)
+    return _SQUEEZED_DATUM_JOIN_RE.sub(r'\1', s)
+
+
 def is_table_squeezed(df) -> bool:
     """
-    检测 DataFrame 是否存在列挤压问题（即因提取器列边界合并导致多个数值/元素挤入单个单元格）。
+    检测 DataFrame 是否存在列挤压问题（即因提取器列边界合并导致多个数值/元素挤入单个单元格，
+    或因缺少横线导致多行数据被换行符打包进 1-2 个单元格）。
     """
-    if df is None or df.empty or df.shape[1] == 0:
+    if df is None or getattr(df, 'empty', True) or getattr(df, 'shape', (0, 0))[1] == 0:
         return False
     for col_idx in range(df.shape[1]):
         col_vals = df.iloc[:, col_idx].dropna().astype(str).tolist()
         if not col_vals:
             continue
-        squeezed_count = sum(1 for v in col_vals if len(re.findall(r'(?<![A-Za-z0-9_])[-+]?\d+(?:\.\d+)?(?![A-Za-z0-9_])', str(v))) >= 2 and len(str(v).split()) >= 2)
+        norm_vals = [
+            re.sub(r'(?<=\d)\s*\.\s*(?=\d)', '.', _normalize_meta_text(v).replace('\u2212', '-'))
+            for v in col_vals
+        ]
+        squeezed_count = 0
+        for nv in norm_vals:
+            nv_s = _collapse_single_datum_expressions(nv)
+            toks = [t.strip(',;()[]') for t in nv_s.split()]
+            is_num_tok = [bool(_SQUEEZED_TOK_NUM_RE.match(t)) for t in toks]
+            has_adj_nums = any(is_num_tok[i] and is_num_tok[i + 1] for i in range(len(is_num_tok) - 1))
+            if len(col_vals) <= 2:
+                if nv.count('\n') >= 2 and sum(1 for ln in nv.splitlines() if _SQUEEZED_NUM_PAT.search(ln)) >= 3:
+                    return True
+                if sum(is_num_tok) >= 4:
+                    return True
+            if has_adj_nums or sum(is_num_tok) >= 3:
+                squeezed_count += 1
         if len(col_vals) >= 3 and (squeezed_count / len(col_vals)) >= 0.3:
             return True
+    return False
+
+
+_GARBLE_URL_DOI_RE = re.compile(r'(?:https?://\S+|www\.\S+|\b10\.\d{4,9}/\S+|\S+@\S+\.\S+|[A-Za-z0-9_]+=[%\w\-]+)', re.IGNORECASE)
+_GARBLE_LATEX_SCRIPT_RE = re.compile(r'[_^]\{([^{}]*)\}')
+_EXT_GARBLE_SYMS = frozenset('!#$%&;<>?@[\\]^`{|}~')
+_SYMBOL_FONT_UNIT_PUA = frozenset({
+    '\uf06d', '\uf0b0', '\uf0b1', '\uf0b4', '\uf0a3', '\uf0b3', '\uf02d', '\uf0ae',
+    '\uf028', '\uf029', '\uf02b', '\uf02f', '\uf03c', '\uf03d', '\uf03e', '\uf05b',
+    '\uf05d', '\uf07e', '\uf0b9', '\uf0bb',
+})
+
+_SPLIT_SHORT_VALID_WORDS = frozenset({
+    'a', 'an', 'the', 'and', 'or', 'in', 'on', 'at', 'to', 'by', 'of', 'for', 'is', 'as', 'no', 'so', 'up',
+    'we', 'he', 'it', 'do', 'go', 'be', 'if', 'my', 'me', 'us', 'are', 'was', 'not', 'but', 'all', 'can',
+    'had', 'has', 'its', 'may', 'new', 'one', 'our', 'out', 'per', 'see', 'two', 'use', 'way', 'who', 'low',
+    'old', 'red', 'wet', 'dry', 'big', 'top', 'end', 'age', 'ore', 'gas', 'oil', 'mud', 'bed', 'cut', 'dip',
+    'ppm', 'ppb', 'wt', 'avg', 'min', 'max', 'std', 'dev', 'var', 'val', 'num', 'row', 'col', 'obs', 'ref',
+    'fig', 'tab', 'map', 'run', 'set', 'sum', 'log', 'ph', 'eh', 'au', 'ag', 'cu', 'pb', 'zn', 'sb', 'as',
+    'fe', 'hg', 'co', 'ni', 'cr', 'mn', 'mg', 'ca', 'na', 'al', 'si', 'ti', 'ba', 'sr', 'rb', 'cs', 'zr',
+    'hf', 'nb', 'ta', 'th', 'la', 'ce', 'pr', 'nd', 'sm', 'eu', 'gd', 'tb', 'dy', 'ho', 'er', 'tm', 'yb',
+    'lu', 'bi', 'mo', 'sn', 'se', 'te', 'pt', 'pd', 'py', 'qz', 'gn', 'sp', 'cp', 'po', 'ap', 'bt', 'ms',
+    'pl', 'kf', 'ep', 'cal', 'dol', 'ank', 'brt', 'fl', 'via', 'vs', 'non', 'sub', 'pre', 'syn', 'post',
+    'mid', 'geo', 'sem', 'edx', 'xrf', 'xrd', 'icp', 'bar', 'km', 'cm', 'mm', 'um', 'nm', 'ma', 'ga', 'ka',
+    'day', 'yr', 'yrs', 'yes', 'off', 'etc', 'est', 'act', 'alt', 'mod', 'rel', 'pit', 'raw', 'bad',
+    'high', 'rich', 'poor', 'fine', 'thin', 'deep', 'wide', 'type', 'zone', 'vein', 'rock', 'host', 'core',
+    'rim', 'bulk', 'pure', 'mean', 'mode', 'mass', 'peak', 'band', 'grain', 'size', 'area', 'site', 'spot',
+})
+_SPLIT_DOMAIN_LOWER_TOKENS = frozenset({
+    'nd', 'bdl', 'tr', 'na', 'nil', 'qtz', 'qz', 'py', 'gn', 'sp', 'cp', 'po', 'stib', 'stb', 'sph', 'gal',
+    'cc', 'cal', 'dol', 'ank', 'brt', 'fl', 'chl', 'ser', 'ms', 'bt', 'pl', 'kf', 'ep', 'km', 'cm', 'mm',
+    'um', 'nm', 'ml', 'kg', 'mg', 'ppm', 'ppb', 'wt', 'ma', 'ga', 'ka', 'yrs', 'yr', 'vs', 'et', 'al', 'etc',
+    'sb', 'pb', 'zn', 'fe', 'cu', 'as', 'ag', 'au', 'hg', 'bi', 'sn', 'mo', 'se', 'te', 'co', 'ni', 'cr',
+    'mn', 'ca', 'si', 'ti', 'ba', 'sr', 'rb', 'cs', 'zr', 'hf', 'nb', 'ta', 'th', 'la', 'ce', 'pr', 'sm',
+    'eu', 'gd', 'tb', 'dy', 'ho', 'er', 'tm', 'yb', 'lu', 'st', 'rd',
+})
+_SPLIT_BOUND_SUFFIX_RE = re.compile(
+    r'^(?:izations?|isations?|ifications?|ations?|tions?|sions?|zations?|utions?|gations?|cations?|tations?|lations?|nations?|rations?|'
+    r'ments?|ness(?:es)?|ities|icity|ically|ical|ological|ologies|ology|graphy|metry|scopy|'
+    r'ings?|ated|ating|ized|izing|ised|ising|able|ible|ance|ence|eral|ntal|alogical|aracterization|'
+    r'inued|ectral|eposit|cation|lution|mages|pots|irms|ther|ich|ium|eously|ively|ously|ally|'
+    r'ed|es|er|ers|est|ism|ist|ists|oids?|ites?|ize|ise|ures?)$'
+)
+_SPLIT_IMPOSSIBLE_ONSET_RE = re.compile(
+    r'^(?:nt|nd|mp|ld|lt|lf|lk|lm|lp|ls|rb|rc|rd|rf|rg|rk|rl|rm|rn|rp|rs|rt|rv|rz|'
+    r'sb|sd|sg|sr|sv|tl|tn|tm|ts|tz|ct|pt|ft|xt|ck|cs|ps|mn|bn|gn|pn|kn|'
+    r'x[bcdfghjklmnpqrstvwxz]|xam|rld|lve|lci|lfe|mbi|nfo|nly|nve|rke|rme|rro|rso|tio|tiv|tral)'
+)
+_SPLIT_THREE_CONS_RE = re.compile(r'^[bcdfghjklmnpqrstvwxz]{3,}')
+_SPLIT_VALID_THREE_CONS_RE = re.compile(r'^(?:str|spr|scr|spl|shr|thr|squ|sch|sph|chr|chl|phr|pht)')
+_SPLIT_VALID_Y_SHORT = frozenset({'by', 'my', 'fly', 'dry', 'cry', 'try', 'fry', 'sky', 'shy', 'why', 'spy', 'ply', 'sly', 'pry', 'wry', 'sty', 'rye'})
+_SCI_DATA_CELL_RE = re.compile(
+    r'^(?:[<>≤≥±~]?\s*[−\-–+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~至]|to)\s*[−\-–+]?\d+(?:\.\d+)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C|m|km|cm|mm|g|kg)?|n\.?d\.?|b\.?d\.?l?\.?|NA)$',
+    re.IGNORECASE,
+)
+_EN_PROSE_STOPWORDS = frozenset({
+    'the', 'of', 'in', 'and', 'to', 'for', 'with', 'by', 'from', 'on', 'at', 'as', 'is', 'are', 'was',
+    'were', 'that', 'which', 'this', 'these', 'an', 'be', 'have', 'has', 'had', 'can', 'also', 'its',
+    'their', 'our', 'we', 'based',
+})
+
+
+def _norm_sci_cell(val: object) -> str:
+    s = _normalize_meta_text(val).replace('\u2212', '-').lstrip("'").strip()
+    s = re.sub(r'(?<=\d)\s*\.\s*(?=\d)', '.', s)
+    return re.sub(r'(?:^|(?<=[\s/]))([-+])\s+(?=\d)', r'\1', s)
+
+
+def is_font_garbled_dataframe(df) -> bool:
+    """
+    Detect font-encoding garble in extracted DataFrames:
+    - C0 control chars, U+FFFD replacement chars, pdfplumber (cid:N), dense PUA sequences
+    - ASCII-shifted / sequential Type1 subset glyph mojibake (without C0/PUA codepoints).
+    """
+    if df is None or getattr(df, 'empty', True):
+        return False
+    texts = []
+    for c in getattr(df, 'columns', []):
+        cs = str(c).strip() if c is not None else ''
+        if cs and not re.match(r'^(?:Col_?\d+|Column_?\d+|Unnamed(?:\s*[:_]\s*\d+)?|\d+)$', cs, re.IGNORECASE):
+            texts.append(cs)
+    for v in df.values.flatten():
+        if v is not None:
+            vs = str(v).strip()
+            if vs and vs.lower() not in ('nan', 'none'):
+                texts.append(vs)
+    if not texts:
+        return False
+
+    joined = '\n'.join(texts)
+    if len(re.findall(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', joined)) >= 2:
+        return True
+    if joined.count('\ufffd') >= 2:
+        return True
+    if len(re.findall(r'\(cid:\d+\)', joined)) >= 2:
+        return True
+    pua_chars = re.findall(r'[\ue000-\uf8ff]', joined)
+    if pua_chars:
+        non_unit_pua = [ch for ch in pua_chars if ch not in _SYMBOL_FONT_UNIT_PUA]
+        if non_unit_pua:
+            non_unit_joined = ''.join(ch for ch in joined if ch not in _SYMBOL_FONT_UNIT_PUA)
+            if len(set(non_unit_pua)) >= 3 or len(non_unit_pua) >= 4 or re.search(r'[\ue000-\uf8ff]{3,}', non_unit_joined):
+                return True
+
+    asc_run_cells = 0
+    moji_cells = 0
+    moji_tokens = 0
+
+    def _is_asc_garble_run(run_s: str) -> bool:
+        if len(run_s) < 4:
+            return False
+        has_alpha = any(ch.isalpha() for ch in run_s)
+        has_punct = any(not ch.isalnum() for ch in run_s)
+        if has_punct and (has_alpha or any(ch in ':;<=>?@[\\]^`{|}~#$%&()*+' for ch in run_s)):
+            return True
+        if run_s.isalpha() and len(run_s) >= 5:
+            return True
+        return False
+
+    for t in texts:
+        cleaned = _GARBLE_LATEX_SCRIPT_RE.sub(r'\1', _GARBLE_URL_DOI_RE.sub(' ', t))
+        cell_has_asc = False
+        cell_has_moji = False
+        for tok in cleaned.split():
+            if re.match(r'^[<>≤≥~±]?\s*[-+]?\d+(?:\.\d+)?%?(?:\s*[~～\-–—±]\s*[-+]?\d+(?:\.\d+)?%?(?:\(\d+\))?)+$', tok):
+                continue
+            run = ''
+            for ch in tok:
+                if 0x21 <= ord(ch) <= 0x7E:
+                    if not run:
+                        run = ch
+                    elif ord(ch) - ord(run[-1]) == 1:
+                        run += ch
+                    else:
+                        if _is_asc_garble_run(run):
+                            cell_has_asc = True
+                        run = ch
+                else:
+                    if _is_asc_garble_run(run):
+                        cell_has_asc = True
+                    run = ''
+            if _is_asc_garble_run(run):
+                cell_has_asc = True
+
+            tok_clean = re.sub(r'\[\d+(?:[,\-–]\d+)*\]', '', tok)
+            tok_clean = re.sub(r'%o\b', '‰', tok_clean)
+            tok_clean = re.sub(r'\(\s*[<>=≤≥]?\s*[-+]?\d+(?:\.\d+)?%?(?:\s*[–\-~]\s*[-+]?\d+(?:\.\d+)?%?)?\s*\)', '', tok_clean)
+            if not tok_clean or re.match(r'^(?:\*{1,4}|~{1,4}|10\^[-+]?\d+|(?:[A-Z]&[A-Z])|p\s*[<>]\s*0\.\d+|\^#|\{\})$', tok_clean, re.IGNORECASE):
+                continue
+            sandwiched = bool(re.search(
+                r'(?:[A-Za-z0-9][!#$\\`{}][A-Za-z0-9]|[A-Za-z][|][A-Za-z0-9]|[A-Za-z0-9][|][A-Za-z]|[A-Za-z][%?][0-9]|[0-9][%?][A-Za-z])',
+                tok_clean,
+            ))
+            tok_no_sep = tok_clean.strip('.,;:!?*()[]"\'')
+            distinct_weird = {ch for ch in tok_no_sep if ch in _EXT_GARBLE_SYMS} - {';', '%', '^', '{', '}'}
+            if '!' in tok_no_sep and tok_no_sep.count('!') >= 2:
+                distinct_weird.add('!dup')
+            if '%' in tok_no_sep and re.search(r'(?:^[%!]|[!/]%|[%!]{2,})', tok_no_sep):
+                distinct_weird.add('%bad')
+            if sandwiched or len(distinct_weird) >= 2:
+                cell_has_moji = True
+                moji_tokens += 1
+        if cell_has_asc:
+            asc_run_cells += 1
+        if cell_has_moji:
+            moji_cells += 1
+
+    return bool(
+        asc_run_cells >= 2
+        or (moji_cells >= 2 and moji_tokens >= 3)
+        or (asc_run_cells >= 1 and moji_cells >= 1)
+    )
+
+
+def _is_midword_split_pair(s1: str, s2: str) -> bool:
+    s1r = s1.rstrip()
+    s2l = s2.lstrip()
+    if not s1r or not s2l or not s1r[-1].isalpha() or not s2l[0].islower():
+        return False
+    if re.search(r'(?:https?://|www\.|@)', s1r) or re.search(r'(?:https?://|www\.|@)', s2l):
+        return False
+    m1 = re.search(r'([A-Za-z]+)$', s1r)
+    m2 = re.match(r'^([a-z]+)', s2l)
+    if not m1 or not m2:
+        return False
+    lw, rw = m1.group(1), m2.group(1)
+    if len(lw) + len(rw) < 3 or rw in _SPLIT_DOMAIN_LOWER_TOKENS:
+        return False
+    is_single_code_cell = (s1r == lw and len(lw) <= 2)
+    is_num_unit_tail = bool(len(lw) == 1 and re.search(r'\d[\s\xa0\u2009]+[A-Za-z]$', s1r))
+    if len(rw) == 1 and rw != 'a':
+        return True
+    if not re.search(r'[aeiouy]', rw):
+        return True
+    if re.match(r'^[bcdfghjklmnpqrstvwxz]{1,2}y$', rw) and rw not in _SPLIT_VALID_Y_SHORT:
+        return True
+    if _SPLIT_IMPOSSIBLE_ONSET_RE.match(rw):
+        return True
+    if _SPLIT_THREE_CONS_RE.match(rw) and not _SPLIT_VALID_THREE_CONS_RE.match(rw):
+        return True
+    if _SPLIT_BOUND_SUFFIX_RE.match(rw):
+        return True
+    if not is_single_code_cell and not is_num_unit_tail:
+        if len(lw) <= 2 and lw.lower() not in _SPLIT_SHORT_VALID_WORDS:
+            return True
+        if len(lw) >= 4 and len(rw) >= 3 and lw.lower().endswith('i') and lw.lower() not in {
+            'anti', 'mini', 'semi', 'multi', 'poly', 'fungi', 'cacti', 'radii', 'alkali', 'nuclei', 'taxi', 'ski',
+        }:
+            return True
+        if len(lw) >= 3 and len(rw) >= 3 and lw.lower().endswith('v') and lw.lower() not in {'rev', 'spiv', 'ev'}:
+            return True
+        if (
+            len(lw) <= 4
+            and lw.endswith(('ch', 'wh', 'qu', 'sh', 'th'))
+            and lw.lower() not in {
+                'which', 'such', 'much', 'rich', 'with', 'both', 'path', 'bath', 'math',
+                'high', 'fish', 'wash', 'mesh', 'ash', 'rush', 'push', 'depth', 'width',
+                'north', 'south', 'earth', 'month', 'smith', 'worth',
+            }
+        ):
+            return True
+    return False
+
+
+_PROSE_HDR_LEADING_RE = re.compile(
+    r'^(?:[-+±~*·•,.;:!?，。；：！？、)）\]】]|(?:（|\()\s*\d+(?:\s*[）)]|\s+)|[-+±~]\s*\d+|\d+(?:\.\d+)?\s+[\u4e00-\u9fff])'
+)
+_CN_PROSE_HDR_CLAUSE_RE = re.compile(
+    r'(?:的有效|的形式|存在于|以.{1,8}形式|表明|认为|显示|导致|具有|位于|处于|因此|由于|以及|之间|之一|并且|而且|虽然|但是|可以|通过|从而|相对(?:较低|较高)|(?:进入|包括|来自|约束|研究)$)'
+)
+
+
+def _is_prose_fragment_header(col_text: str) -> bool:
+    """Return True if a column header resembles a prose/formula fragment rather than a clean column label."""
+    if col_text is None:
+        return False
+    hs = _normalize_meta_text(col_text)
+    if not hs:
+        return False
+    if any(p in hs for p in ('。', '；', ';', '，', '！', '？', '\n')) or re.search(r',\s*[\u4e00-\u9fff]{2,}', hs):
+        return True
+    if _PROSE_HDR_LEADING_RE.match(hs):
+        return True
+    hs_compact = re.sub(r'\s+', '', hs)
+    if _CN_PROSE_HDR_CLAUSE_RE.search(hs_compact):
+        return True
+    if len(hs_compact) > 8 and '的' in hs_compact and not re.search(r'(?:特征|组合|关系|类型|分布|划分|年代|成因|作用|影响|演化|成分|性质|产状)$', hs_compact):
+        return True
+    return False
+
+
+def is_midword_split_prose_table(df) -> bool:
+    """
+    Detect prose/figure pseudo-tables created when text-strategy extractors slice
+    multi-column prose paragraphs (English, fullwidth ASCII, or Chinese) across column boundaries.
+    """
+    if df is None or getattr(df, 'empty', True) or df.shape[1] < 2 or df.shape[0] < 3:
+        return False
+    non_empty = []
+    for v in df.values.flatten():
+        if v is not None:
+            vs = _normalize_meta_text(v)
+            if vs and vs.lower() not in ('nan', 'none'):
+                non_empty.append(vs)
+    if not non_empty:
+        return False
+    sci_num_ratio = sum(1 for v in non_empty if _SCI_DATA_CELL_RE.match(_norm_sci_cell(v))) / len(non_empty)
+    if sci_num_ratio >= 0.15:
+        return False
+
+    rows_to_check = []
+    hdrs = [_normalize_meta_text(c) if c is not None else '' for c in df.columns]
+    hdr_levels = [re.split(r'\s*>\s*', h) for h in hdrs]
+    max_lvls = max((len(x) for x in hdr_levels), default=1)
+    for lv in range(max_lvls):
+        row_lv = []
+        for x in hdr_levels:
+            val = x[lv].strip() if lv < len(x) else ''
+            if re.match(r'^(?:Col_?\d+|Column_?\d+|Unnamed(?:\s*[:_]\s*\d+)?)$', val, re.IGNORECASE):
+                val = ''
+            row_lv.append(val)
+        rows_to_check.append(row_lv)
+    for r in range(df.shape[0]):
+        rows_to_check.append([
+            _normalize_meta_text(df.iat[r, c]) if df.iat[r, c] is not None and str(df.iat[r, c]).strip().lower() not in ('nan', 'none') else ''
+            for c in range(df.shape[1])
+        ])
+
+    split_count = 0
+    split_rows = 0
+    hyphen_wraps = 0
+    fig_hits = 0
+    cn_split_rows = 0
+    cn_prose_rows = 0
+    cn_punct_frag_cells = 0
+    for r_vals in rows_to_check:
+        non_e = [(c, v) for c, v in enumerate(r_vals) if v]
+        if not non_e:
+            continue
+        row_has_split = False
+        row_has_cn_split = False
+        rebuilt = []
+        for idx_p, (c, v) in enumerate(non_e):
+            if re.fullmatch(r'[\s,.;:!?()\[\]，。；：！？（）【】、]+', v) or re.match(r'^[)）\]][,.;:，。；：]*$', v):
+                cn_punct_frag_cells += 1
+            if idx_p > 0:
+                prev_c, prev_v = non_e[idx_p - 1]
+                if c - prev_c <= 2 and _is_midword_split_pair(prev_v, v):
+                    split_count += 1
+                    row_has_split = True
+                    rebuilt[-1] = rebuilt[-1] + v
+                    continue
+                if c - prev_c <= 2:
+                    pv_s, v_s = prev_v.rstrip(), v.lstrip()
+                    if pv_s and v_s and re.match(r'[\u4e00-\u9fff]', pv_s[-1]) and re.match(r'[\u4e00-\u9fff，。；：）,:;)]', v_s[0]):
+                        if (
+                            pv_s[-1] in '的了与和在是为对由被将把及于从向到而或来作'
+                            or v_s[0] in '，。；：）,:;)'
+                            or len(pv_s) == 1
+                            or len(v_s) == 1
+                        ):
+                            row_has_cn_split = True
+            rebuilt.append(v)
+        if row_has_split:
+            split_rows += 1
+        if row_has_cn_split:
+            cn_split_rows += 1
+        if re.search(r'[A-Za-z]{2,}-$', non_e[-1][1]):
+            hyphen_wraps += 1
+        rebuilt_line = ' '.join(rebuilt)
+        rebuilt_compact = re.sub(r'\s+', '', rebuilt_line)
+        if re.match(r'^(?:Figure|Fig\.?|Plate|图|附图)\s*\d+[\.\:\s]', rebuilt_line, re.IGNORECASE):
+            fig_hits += 1
+        if (
+            len(re.findall(r'[\u4e00-\u9fff]', rebuilt_compact)) >= 14
+            and (
+                '。' in rebuilt_compact
+                or '；' in rebuilt_compact
+                or ';' in rebuilt_compact
+                or (
+                    ('，' in rebuilt_compact or ',' in rebuilt_compact)
+                    and bool(re.search(r'(?:的|了|表明|显示|认为|因此|由于|存在于|位于|主要|分布|组成|相对|导致)', rebuilt_compact))
+                )
+            )
+            and sum(1 for _, vv in non_e if _SCI_DATA_CELL_RE.match(_norm_sci_cell(vv))) <= 1
+        ):
+            cn_prose_rows += 1
+
+    if (split_count >= 4 and (split_rows / max(1, df.shape[0])) >= 0.15) or (
+        split_count >= 2 and (hyphen_wraps >= 2 or fig_hits >= 1)
+    ):
+        return True
+
+    # Chinese chopped-prose / running-header split grid detection (protects structured summary tables)
+    hdrs_non_ph = [
+        h for h in hdrs
+        if h and not re.match(r'^(?:Col_?\d+|Column_?\d+|Unnamed(?:\s*[:_]\s*\d+)?)$', h, re.I)
+    ]
+    hdr_joined = re.sub(r'\s+', '', ' '.join(hdrs_non_ph))
+    has_cn_running_hdr = bool(re.search(r'(?:等：|学报|：来自|图\s*\d+|研究$|约束$)', hdr_joined))
+    has_clean_cn_hdrs = (
+        not has_cn_running_hdr
+        and not any(_is_prose_fragment_header(h) for h in hdrs_non_ph)
+        and sum(1 for h in hdrs_non_ph if len(h) <= 18) >= max(2, int(df.shape[1] * 0.6))
+        and any(kw in hdr_joined for kw in ('矿床', '样品', '样号', '矿物', '阶段', '编号', '测点', '同位素', '模型', '特征', '元素', '年龄', '规模', '岩性'))
+    )
+    if sci_num_ratio < 0.12 and not has_clean_cn_hdrs:
+        if (cn_prose_rows >= 4 and (cn_prose_rows / max(1, df.shape[0])) >= 0.30) or (
+            cn_split_rows >= 4 and (cn_split_rows / max(1, df.shape[0])) >= 0.25 and (cn_prose_rows >= 2 or cn_punct_frag_cells >= 2 or has_cn_running_hdr)
+        ) or (
+            has_cn_running_hdr and (cn_prose_rows >= 2 or cn_split_rows >= 2 or fig_hits >= 1)
+        ):
+            return True
+
     return False
 
 
@@ -1317,16 +1792,29 @@ def is_table_low_quality(df) -> bool:
     if df is None or df.empty or df.shape[0] < 1 or df.shape[1] < 1:
         return True
 
+    if is_font_garbled_dataframe(df):
+        return True
+
+    if is_midword_split_prose_table(df):
+        return True
+
     # 1. 检查是否混入了正文段落或论文元数据（基金项目、作者简介、章节标题等）
     article_metadata_kws = ['基金项目', '作者简介', '中图分类号', '文献标识码', '收稿日期', '通信作者', '引用格式', 'received:', 'accepted:', 'revised:']
     prose_pollution_count = 0
     
-    # 检查表头是否属于合法的文本/描述型表格（通用科学表头保护）
+    # 检查表头是否属于合法的文本/描述型表格（通用科学表头保护，排除正文片段伪表头）
+    _norm_hdrs = [_normalize_meta_text(c) for c in df.columns]
+    _clean_hdrs = [h for h in _norm_hdrs if h and not _is_prose_fragment_header(h)]
     header_str = ' '.join(str(c) for c in df.columns).lower()
-    is_valid_summary_table = any(kw in header_str for kw in [
-        '时间', '单位', '内容', '特征', '描述', '层位', '构造', '类型', '阶段', '矿物', '样品', '岩性', '年龄', '方法', '来源', '编号', '地点', '产状',
-        'variable', 'parameter', 'description', 'definition', 'property', 'value', 'type', 'category', 'method', 'condition', 'name', 'unit'
-    ])
+    _clean_header_str = ' '.join(_clean_hdrs).lower()
+    is_valid_summary_table = (
+        not any(_is_prose_fragment_header(h) for h in _norm_hdrs if h)
+        and any(kw in _clean_header_str for kw in [
+            '时间', '单位', '内容', '特征', '描述', '层位', '构造', '类型', '阶段', '矿物', '样品', '岩性', '年龄', '方法', '来源', '编号', '地点', '产状',
+            'variable', 'parameter', 'description', 'definition', 'property', 'value', 'type', 'category', 'method', 'condition', 'name', 'unit',
+            'assemblage', 'paragenesis', 'sequence', 'stage', 'stages', 'mineral'
+        ])
+    )
     
     for r in range(df.shape[0]):
         row_cells = [str(df.iat[r, c]).strip() for c in range(df.shape[1]) if str(df.iat[r, c]).strip() not in ['', 'nan', 'none']]
@@ -1343,10 +1831,129 @@ def is_table_low_quality(df) -> bool:
         if len(row_cells) == 1 and len(row_str) >= 30 and '。' in row_str and not is_valid_summary_table:
             prose_pollution_count += 1
             continue
+        # 匹配 [Image: ...] 占位伪表（常见于 MinerU 将插图+正文混切为 2 列）
+        if df.shape[1] <= 3 and any(re.search(r'\[Image\s*:', str(c), re.I) for c in df.columns) and any('。' in v or len(v) >= 30 for v in row_cells):
+            prose_pollution_count += 1
+            continue
 
     # 只要包含 2 行以上论文正文/元数据污染行，且占比超过 30%，判定为污染表
     if prose_pollution_count >= 2 and (df.shape[0] <= 4 or prose_pollution_count / max(1, df.shape[0]) >= 0.3):
         return True
+
+    # 1b. 双列/单列连续正文段落伪表及跨栏混吞整段正文拦截（保护结构化汇总表）
+    if df.shape[1] <= 4 and df.shape[0] >= 4:
+        _sci_num_cell_re = re.compile(
+            r'^(?:[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~至]\s*[-+]?\d+(?:\.\d+)?)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C)?)$',
+            re.IGNORECASE,
+        )
+        _lower_start_re = re.compile(r'^[a-z][a-z\s,;(\-]{10,}')
+        _trailing_break_re = re.compile(
+            r'(?:[A-Za-z]-$|\b(?:the|a|an|of|to|in|for|and|or|by|with|from|on|at|as|is|are|was|were|that|which|this|these|their)$)'
+        )
+        _en_stop_re = re.compile(r'\b(?:the|of|in|and|to|for|with|from|that|this|these|were|was|are|is|have|has|had|which)\b', re.IGNORECASE)
+        _norm_all_cells = [
+            _normalize_meta_text(df.iat[r, c])
+            for r in range(df.shape[0])
+            for c in range(df.shape[1])
+            if df.iat[r, c] is not None and str(df.iat[r, c]).strip().lower() not in ("", "nan", "none")
+        ]
+        if len(_norm_all_cells) >= 6:
+            _tbl_sci_ratio = sum(1 for v in _norm_all_cells if _sci_num_cell_re.match(v)) / len(_norm_all_cells)
+            if _tbl_sci_ratio < 0.55:
+                for c_idx in range(df.shape[1]):
+                    _c_hdr = _normalize_meta_text(df.columns[c_idx])
+                    _c_hdr_stops = len(_en_stop_re.findall(_c_hdr))
+                    _hdr_is_prose_or_ph = (
+                        not _c_hdr
+                        or bool(re.match(r'^(?:Col_?\d+|Column_?\d+|Unnamed(?:\s*[:_]\s*\d+)?|\d+)$', _c_hdr, re.I))
+                        or len(_c_hdr) >= 40
+                        or _c_hdr.endswith('-')
+                        or (_c_hdr_stops >= 2 and len(_c_hdr.split()) >= 5)
+                        or '。' in _c_hdr
+                    )
+                    if not _hdr_is_prose_or_ph:
+                        continue
+                    _c_vals = [
+                        _normalize_meta_text(df.iat[r, c_idx])
+                        for r in range(df.shape[0])
+                        if df.iat[r, c_idx] is not None and str(df.iat[r, c_idx]).strip().lower() not in ("", "nan", "none")
+                    ]
+                    if len(_c_vals) >= 6:
+                        _avg_c_len = sum(len(v) for v in _c_vals) / len(_c_vals)
+                        _hyphen_cnt = sum(1 for v in _c_vals if len(v) >= 12 and v.rstrip().endswith('-'))
+                        _trail_prep_cnt = sum(1 for v in _c_vals if len(v) >= 20 and _trailing_break_re.search(v))
+                        _stop_prose_cnt = sum(
+                            1 for v in _c_vals
+                            if len(v.split()) >= 6 and len(_en_stop_re.findall(v)) >= 2
+                        )
+                        _wrap_hits = sum(
+                            1 for v in _c_vals
+                            if (len(v.split()) >= 3 and _lower_start_re.match(v) and (len(_en_stop_re.findall(v)) >= 1 or '.' in v or v.rstrip().endswith('-')))
+                            or (len(v) >= 20 and _trailing_break_re.search(v))
+                        )
+                        _has_real_prose_breaks = (
+                            _hyphen_cnt >= 2
+                            or _trail_prep_cnt >= 2
+                            or (_stop_prose_cnt >= 4 and _wrap_hits >= 3)
+                        )
+                        if (
+                            _avg_c_len >= 26
+                            and _has_real_prose_breaks
+                            and (_tbl_sci_ratio < 0.25 or (_wrap_hits / len(_c_vals) >= 0.35 and df.shape[1] <= 3))
+                        ):
+                            return True
+
+        if df.shape[1] <= 2 and len(_norm_all_cells) >= 6:
+            num_cell_ratio = sum(1 for v in _norm_all_cells if _sci_num_cell_re.match(v)) / len(_norm_all_cells)
+            if num_cell_ratio < 0.12:
+                long_cells = [v for v in _norm_all_cells if len(v) >= 28]
+                cn_sent_re = re.compile(r'[\u4e00-\u9fa5]{10,}.*[，。；]')
+                cont_hits = sum(
+                    1 for v in _norm_all_cells
+                    if (_lower_start_re.match(v) and (len(_en_stop_re.findall(v)) >= 1 or '.' in v or v.rstrip().endswith('-')))
+                    or (len(v) >= 25 and _trailing_break_re.search(v))
+                    or (len(v) >= 28 and cn_sent_re.search(v))
+                    or (len(v.split()) >= 6 and len(_en_stop_re.findall(v)) >= 2)
+                )
+                if len(long_cells) / len(_norm_all_cells) >= 0.45 and (cont_hits / len(_norm_all_cells)) >= 0.30:
+                    return True
+                # 中文窄列断行散文/标点碎片（如 162x2 正文段被折成短行含 （1）/（2）/。/；/，）
+                _clean_sum_hdr = (
+                    is_valid_summary_table
+                    and not any(_is_prose_fragment_header(str(c)) or len(str(c)) > 25 for c in df.columns)
+                )
+                if df.shape[0] >= 6 and not _clean_sum_hdr:
+                    _punct_frags = sum(1 for v in _norm_all_cells if re.fullmatch(r'[\s,.;:!?()\[\]，。；：！？（）【】、]+', v))
+                    _row_joined_2c = [
+                        re.sub(
+                            r'\s+', '',
+                            ' '.join(
+                                _normalize_meta_text(df.iat[r, c])
+                                for c in range(df.shape[1])
+                                if df.iat[r, c] is not None and str(df.iat[r, c]).strip().lower() not in ("", "nan", "none")
+                            )
+                        )
+                        for r in range(df.shape[0])
+                    ]
+                    _cn_clause_rows = sum(
+                        1 for ln in _row_joined_2c
+                        if len(re.findall(r'[\u4e00-\u9fff]', ln)) >= 6
+                        and (
+                            '。' in ln
+                            or '；' in ln
+                            or ';' in ln
+                            or bool(re.search(r'[（(][1-9][）)]', ln))
+                            or (('，' in ln or ',' in ln) and bool(re.search(r'(?:的|了|表明|显示|认为|因此|由于|存在|位于|相对|之间|以及)', ln)))
+                        )
+                    )
+                    if (_cn_clause_rows >= 4 and _cn_clause_rows / max(1, df.shape[0]) >= 0.20) or (
+                        _punct_frags >= 5 and _cn_clause_rows >= 2
+                    ):
+                        return True
+                # 若表头含 [Image: ...] 占位符或第 2 列为全空 Col_2，且首列为含句号长句或超过 45% 长段正文，拦截
+                has_img_placeholder_hdr = any(re.search(r'\[Image\s*:', str(c), re.I) for c in df.columns)
+                if has_img_placeholder_hdr and (any('。' in v for v in _norm_all_cells) or len(long_cells) / len(_norm_all_cells) >= 0.5):
+                    return True
 
     # 2. 检查是否有竖排文字拆行导致的碎片化（例如某列连续多行只有单个汉字且无其他有效列支撑）
     common_single_cn_tokens = {
@@ -1356,6 +1963,8 @@ def is_table_low_quality(df) -> bool:
     }
     total_cells = df.shape[0] * df.shape[1]
     non_empty = sum(1 for v in df.values.flatten() if v is not None and str(v).strip() and str(v).strip().lower() not in ['', 'nan', 'none'])
+    if non_empty == 0:
+        return True
     for c in range(min(3, df.shape[1])):
         col_vals = [str(df.iat[r, c]).strip() for r in range(df.shape[0]) if str(df.iat[r, c]).strip() not in ['', 'nan', 'none']]
         single_chars = [v for v in col_vals if len(v) == 1 and re.match(r'[\u4e00-\u9fa5]', v) and v not in common_single_cn_tokens]
@@ -1376,10 +1985,40 @@ def is_table_low_quality(df) -> bool:
     is_geochem_table = bool(re.search(geo_elem_pattern, col_str_joined, re.IGNORECASE))
 
     if df.shape[0] >= 3 and df.shape[1] >= 3 and (non_empty / total_cells) < 0.25:
-        # 通用科学稀疏矩阵保护：若有明确表头且含数值或单位，或符合领域特征，予以保留（稀疏豁免不局限于单一学科）
-        has_numeric = any(re.search(r'\d', str(v)) for v in df.values.flatten() if v is not None)
-        has_named_header = any(bool(str(c).strip() and not str(c).startswith('Unnamed:')) for c in df.columns)
-        if not (is_geochem_table or (has_numeric and has_named_header and (non_empty / total_cells) >= 0.08)):
+        # 通用科学稀疏矩阵保护：排除 ColN / Unnamed / 纯数字等无意义占位表头，防止散文/图例网格漏放
+        sci_val_re = re.compile(
+            r'^[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~]\s*[-+]?\d+(?:\.\d+)?)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C)?$'
+        )
+        sci_num_cnt = sum(
+            1 for v in df.values.flatten()
+            if v is not None and sci_val_re.match(str(v).strip())
+        )
+        non_placeholder_headers = [
+            str(c).strip() for c in df.columns
+            if str(c).strip()
+            and not re.match(r'^(?:Unnamed:\s*\d+|Col_?\d+|Column_?\d+|\d+)$', str(c).strip(), re.IGNORECASE)
+        ]
+        placeholder_ratio = 1.0 - (len(non_placeholder_headers) / max(1, df.shape[1]))
+        if df.shape[1] >= 4 and placeholder_ratio >= 0.40 and sci_num_cnt < max(3, int(non_empty * 0.08)):
+            return True
+        if df.shape[1] >= 6 and placeholder_ratio >= 0.70 and (non_empty / total_cells) < 0.30:
+            col0_prose_hits = sum(
+                1 for r in range(df.shape[0])
+                if df.iat[r, 0] is not None and str(df.iat[r, 0]).strip().lower() not in ('', 'nan', 'none') and (
+                    '。' in str(df.iat[r, 0])
+                    or len(re.findall(r'[\u4e00-\u9fa5]', str(df.iat[r, 0]))) >= 12
+                )
+            )
+            if col0_prose_hits >= 3:
+                return True
+        if not (is_geochem_table or (sci_num_cnt >= 2 and len(non_placeholder_headers) >= 2 and (non_empty / total_cells) >= 0.08)):
+            return True
+
+    # 3b. 拦截超高稀疏单/双列图件/地质图 OCR 错切矩阵（如 325×2 地图标注碎片或 16×1 空行残片）
+    if df.shape[1] <= 2 and df.shape[0] >= 8 and (non_empty / max(1, total_cells)) <= 0.25:
+        sci_val_2c_re = re.compile(r'^[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~]\s*[-+]?\d+(?:\.\d+)?)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C)?$')
+        sci_2c_cnt = sum(1 for v in df.values.flatten() if v is not None and sci_val_2c_re.match(str(v).strip()))
+        if sci_2c_cnt / max(1, non_empty) < 0.15:
             return True
 
     # 4. 检查是否存在 100% 空白列（原生提取常见列切分损坏）
@@ -1403,14 +2042,26 @@ def is_table_low_quality(df) -> bool:
         if not has_named_header and df.shape[0] <= 10 and (non_empty / max(1, total_cells)) < 0.45:
             return True
 
-    # 6. 单列坍缩多列表检测：保留合法单列参数/序列清单（如 ["Param1", "Param2", "Param3"]），
-    #    仅拦截明显由多列科学表格坍缩为 1 列的畸形提取（每行塞入多个空白分隔列/数值字段或整行表题+多列数据）
-    if df.shape[1] == 1 and df.shape[0] >= 3:
+    # 6. 单列坍缩多列表/连续中文正文/坏损乱码检测：保留合法单列参数/序列清单（如 ["Param1", "Param2", "Param3"]），
+    #    拦截多列坍缩表、连续中文长句、期刊页眉断裂块、PUA/C0 坏损文本以及小尺寸图比例尺残片
+    if df.shape[1] == 1 and df.shape[0] >= 2:
         col0_vals = [
             str(df.iat[r, 0]).strip()
             for r in range(df.shape[0])
             if str(df.iat[r, 0]).strip() not in ('', 'nan', 'none')
         ]
+        hdr0_str = str(df.columns[0]).strip()
+        _all_1c_txt = hdr0_str + " " + " ".join(col0_vals)
+        if (
+            len(re.findall(r'[\ue000-\uf8ff\ufffd]', _all_1c_txt)) >= 2
+            or len(re.findall(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', _all_1c_txt)) >= 2
+        ):
+            return True
+        _hdr0_compact = re.sub(r'\s+', '', hdr0_str).lower()
+        if ('\n' in hdr0_str and any(k in _hdr0_compact for k in ('学报', 'journal', 'reviews', 'bulletin'))) and any(
+            '。' in v or len(v) >= 20 for v in col0_vals
+        ):
+            return True
         if len(col0_vals) >= 3:
             if is_table_squeezed(df):
                 return True
@@ -1421,28 +2072,149 @@ def is_table_low_quality(df) -> bool:
             )
             if collapsed_rows >= 3 and (collapsed_rows / len(col0_vals)) >= 0.45:
                 return True
-            hdr0_str = str(df.columns[0]).strip()
+            cn_prose_1c = sum(
+                1 for v in col0_vals
+                if (
+                    '。' in v
+                    or '？' in v
+                    or '！' in v
+                    or (len(v) >= 22 and '，' in v and not re.match(r'^[\d\-+]', v))
+                    or bool(re.search(r'(?:进行了|分析在|根据|由于|表明|可以|可知|显示|其中|本次研究|方面的研究|目前尚不|高低与|有关)', v))
+                )
+            )
+            if (cn_prose_1c >= 2 and (cn_prose_1c / len(col0_vals)) >= 0.35) or cn_prose_1c >= 5:
+                return True
             if (
                 re.match(r'^(?:Table|Tab\.?|表)\s*\d+', hdr0_str, re.IGNORECASE)
                 and len(hdr0_str) >= 25
                 and sum(1 for v in col0_vals if len(v) >= 25 or len(v.split()) >= 4) >= max(2, int(len(col0_vals) * 0.4))
             ):
                 return True
+            if len(col0_vals) >= 15:
+                _dec_1c_ratio = sum(1 for v in col0_vals if re.fullmatch(r'[-+]?\d+(?:\.\d+)?%?', v)) / len(col0_vals)
+                _words_1c = re.findall(r'[A-Za-z]+', ' '.join(col0_vals).lower())
+                if _dec_1c_ratio < 0.10 and len(_words_1c) >= max(20, len(col0_vals) * 2):
+                    _sw_cnt = sum(1 for w in _words_1c if w in _EN_PROSE_STOPWORDS)
+                    if _sw_cnt >= 8 and (_sw_cnt / len(_words_1c)) >= 0.16:
+                        return True
+            if len(col0_vals) >= 10 and (len(hdr0_str) <= 2 or re.match(r'^(?:Col_?\d+|Unnamed(?:\s*[:_]\s*\d+)?|\d+)$', hdr0_str, re.I)):
+                _short_debris = sum(1 for v in col0_vals if len(v) <= 3)
+                _dec_1c = sum(1 for v in col0_vals if re.fullmatch(r'[-+]?\d+\.\d+%?', v))
+                if (_short_debris / len(col0_vals)) >= 0.65 and _dec_1c <= 1:
+                    return True
 
-    # 7. 图注 / 图例伪表过滤（如表头或首行直接为 "Fig. 3 A" / "Histograms of ..." / "Photomicrographs of ..." 且几乎无数据列）
-    if df.shape[0] <= 8:
-        hdr_first = " ".join(
-            [str(c).strip() for c in df.columns[:3]]
-            + ([str(df.iat[0, c]).strip() for c in range(min(3, df.shape[1]))] if df.shape[0] >= 1 else [])
-        )
-        if re.search(
-            r'(?:^|\b)(?:Fig\.?\s*\d+\s*[A-Za-z]?|Figure\s*\d+|Histograms?\s+of|Photomicrographs?\s+of|Back-?scattered\s+electron\s+image)',
+    # 7. 图注 / 图例伪表过滤（如表头或首行直接为 "Fig. 3 A" / "图 5" / "Histograms of ..." / "Photomicrographs of ..." 且几乎无数据列）
+    if df.shape[0] <= 8 or df.shape[1] == 1 or (df.shape[1] <= 4 and df.shape[0] <= 15):
+        _top_check = [str(c).strip() for c in df.columns[:3]]
+        for _ri in range(min(3, df.shape[0])):
+            for _ci in range(min(3, df.shape[1])):
+                _v = str(df.iat[_ri, _ci]).strip()
+                if _v and _v.lower() not in ('nan', 'none'):
+                    _top_check.append(_v)
+        hdr_first = " ".join(_top_check)
+        _has_fig_cue = bool(re.search(
+            r'(?:^|\b)(?:Fig\.?\s*\d+\s*[A-Za-z]?|Figure\s*\d+|Plate\s*\d+|Histograms?\s+of|Photomicrographs?\s+of|Back-?scattered\s+electron\s+image)|(?:图|附图)\s*\d+',
             hdr_first,
             re.IGNORECASE,
-        ):
+        ))
+        _has_1c_scale_hdr = (
+            df.shape[1] <= 2
+            and any(re.search(r'\b\d+\s*(?:cm|mm|μm|µm|um|nm)\b', str(c), re.I) for c in df.columns)
+            and bool(re.search(r'(?:图|附图|Fig\.?|Figure|\([a-f]\)|（[a-f]）)', hdr_first, re.I))
+        )
+        _has_map_scale_legend = (
+            not is_valid_summary_table
+            and df.shape[1] <= 4
+            and df.shape[0] <= 15
+            and any(len(c) <= 20 and re.search(r'\b\d+\s*(?:km|cm|mm|μm|µm|um|nm)\b', c, re.I) for c in ([str(x).strip() for x in df.columns] + all_cells_flat[:8]))
+            and any(re.match(r'^(?:Col_?\d+|Unnamed(?:\s*[:_]\s*\d+)?)$', str(c).strip(), re.I) for c in df.columns)
+            and not any(re.fullmatch(r'[-+]?\d+\.\d+%?', v) for v in all_cells_flat)
+        )
+        if _has_fig_cue or _has_1c_scale_hdr or _has_map_scale_legend:
             num_cells = sum(1 for v in all_cells_flat if re.fullmatch(r'[-+]?\d+(?:\.\d+)?%?', v))
-            if (num_cells / max(1, len(all_cells_flat))) < 0.15:
+            if (num_cells / max(1, len(all_cells_flat))) < 0.15 and (df.shape[0] <= 8 or df.shape[1] == 1 or _has_map_scale_legend):
                 return True
+
+    # 7b. 版权声明/下载水印与极小 1 列比例尺残片拦截（如 (2,1) "© 2010 The Authors" / "py | 0 7 cm"）
+    joined_all_low = (header_str + " " + all_str_concat).lower()
+    if any(
+        bp in joined_all_low
+        for bp in (
+            "this article was downloaded by",
+            "reproduced with permission of the copyright owner",
+            "further reproduction prohibited without permission",
+        )
+    ):
+        return True
+    if df.shape[1] <= 2 and df.shape[0] <= 3:
+        _dec_cnt_sm = sum(1 for v in all_cells_flat if re.fullmatch(r'[-+]?\d+\.\d+%?', v))
+        _has_scale_sm = any(re.search(r'\b\d+\s*(?:cm|mm|μm|um|nm)\b', v, re.I) for v in ([str(x) for x in df.columns] + all_cells_flat))
+        _has_sci_hdr_sm = bool(re.search(r'(?:param|sample|mineral|element|component|parameter|样品|矿物|元素|参数|成分)', header_str, re.I))
+        if _has_scale_sm and _dec_cnt_sm == 0 and not _has_sci_hdr_sm and len(all_cells_flat) <= 4:
+            return True
+    if df.shape[1] == 1 and df.shape[0] <= 3:
+        if "©" in joined_all_low or "all rights reserved" in joined_all_low or "the authors" in joined_all_low:
+            return True
+        dec_cnt_1c = sum(1 for v in all_cells_flat if re.fullmatch(r'[-+]?\d+\.\d+%?', v))
+        has_tbl_lbl = bool(
+            hasattr(df, "attrs")
+            and (
+                TABLE_LABEL_RE.search(str(df.attrs.get("label", "") or ""))
+                or TABLE_LABEL_RE.search(str(df.attrs.get("table_title", "") or ""))
+            )
+        )
+        _hdr0_1c_s = str(df.columns[0]).strip()
+        _is_ph_1c_hdr = bool(re.match(r'^(?:0|Col_?\d+|Unnamed(?:\s*[:_]\s*\d+)?)$', _hdr0_1c_s, re.I))
+        _is_subfig_only = bool(all_cells_flat) and all(re.fullmatch(r'(?:\(?[a-fA-F]\)|（[a-fA-F]）)', v) for v in all_cells_flat)
+        _is_journal_1c = bool(re.search(r'(?:第\s*\d+\s*卷|第\s*\d+\s*期|\d{4}\s*年\s*\d+\s*月|china\s+mining|vol\.?\s*\d+)', joined_all_low, re.I))
+        if (not has_tbl_lbl or _is_ph_1c_hdr or _is_subfig_only or _is_journal_1c) and df.shape[0] <= 2:
+            if dec_cnt_1c == 0 and len(all_cells_flat) <= 2:
+                return True
+
+    # 8. 目录页伪表过滤（仅限窄表 <=4 列：大量带点状引导线或章节编号+页码的行，且非定量数值表）
+    if df.shape[1] <= 4 and df.shape[0] >= 3:
+        toc_row_re = re.compile(
+            r'(?:'
+            r'(?:\.{3,}|…{2,}|·{3,})\s*\d{0,4}\s*$'
+            r'|^(?:第[一二三四五六七八九十百]+[章节]|(?:\d+\.)+\d+\s+[\u4e00-\u9fa5A-Za-z])'
+            r')'
+        )
+        row_strs_toc = [
+            " ".join(
+                str(df.iat[r, c]).strip()
+                for c in range(df.shape[1])
+                if df.iat[r, c] is not None and str(df.iat[r, c]).strip().lower() not in ('', 'nan', 'none')
+            )
+            for r in range(df.shape[0])
+        ]
+        non_empty_toc_rows = [s for s in row_strs_toc if s]
+        if len(non_empty_toc_rows) >= 3:
+            toc_hits = sum(1 for s in non_empty_toc_rows if toc_row_re.search(s))
+            decimal_vals = sum(1 for v in all_cells_flat if re.fullmatch(r'[-+]?\d+\.\d+%?', v))
+            if toc_hits >= 2 and (toc_hits / len(non_empty_toc_rows)) >= 0.35 and decimal_vals <= 1:
+                return True
+
+    # 9. 宽矩阵破碎正文段落伪表拦截（如 12x29 英文摘要/正文按词间距切碎，高空洞且充满介词/冠词短格）
+    if df.shape[1] >= 8 and df.shape[0] >= 3:
+        non_empty_wide = [
+            str(df.iat[r, c]).strip()
+            for r in range(df.shape[0])
+            for c in range(df.shape[1])
+            if df.iat[r, c] is not None and str(df.iat[r, c]).strip().lower() not in ('', 'nan', 'none')
+        ]
+        if non_empty_wide:
+            fill_wide = len(non_empty_wide) / max(1, df.shape[0] * df.shape[1])
+            sci_wide_cnt = sum(1 for v in non_empty_wide if _SCI_DATA_CELL_RE.match(_norm_sci_cell(v)))
+            sci_wide_ratio = sci_wide_cnt / len(non_empty_wide)
+            if fill_wide < 0.70 and sci_wide_ratio < 0.08:
+                stop_cells = sum(
+                    1 for v in non_empty_wide
+                    if not _SCI_DATA_CELL_RE.match(_norm_sci_cell(v))
+                    and len(v.split()) <= 3
+                    and any(w.lower().strip('.,;:()') in _EN_PROSE_STOPWORDS for w in v.split())
+                )
+                if stop_cells >= max(8, df.shape[0]) and (stop_cells / len(non_empty_wide)) >= 0.20:
+                    return True
 
     return False
 
@@ -1508,6 +2280,54 @@ def is_metadata_table(df):
         and ({"email", "e-mail", "correspondence", "lead role", "supporting role"} & combined_hdr_set)
     ):
         return True
+    # Elsevier 首页空格分隔眉题/摘要伪表（如 "A R T I C L E  I N F O" / "a r t i c l e i n f o" 与 "A B S T R A C T"）
+    has_explicit_tbl_attr = bool(
+        hasattr(df, 'attrs') and (
+            TABLE_LABEL_RE.search(str(df.attrs.get('label', '') or ''))
+            or TABLE_LABEL_RE.search(str(df.attrs.get('table_title', '') or ''))
+        )
+    )
+    if df.shape[1] <= 4 and not has_explicit_tbl_attr:
+        probe_tokens = {re.sub(r'\s+', '', str(c)).lower() for c in df.columns if c is not None}
+        for r in range(min(5, len(df))):
+            for c in range(df.shape[1]):
+                v_probe = str(df.iat[r, c] if df.iat[r, c] is not None else '').strip()
+                if v_probe and v_probe.lower() not in ('nan', 'none'):
+                    probe_tokens.add(re.sub(r'\s+', '', v_probe).lower())
+        has_els_art_info = any('articleinfo' in tok for tok in probe_tokens)
+        has_els_abstract = any(
+            tok == 'abstract' or 'articlehistory' in tok or 'abstract:' in tok or 'correspondingauthor' in tok
+            for tok in probe_tokens
+        )
+        if has_els_art_info and (has_els_abstract or df.shape[1] == 2):
+            return True
+
+    # 1b. 宽矩阵/多列首页摘要、关键词与作者单位网格拦截（含 postprocess_dataframe 提升为 '>' 多级表头后的形态）
+    _fm_hdr_s = " ".join(str(c) for c in df.columns).lower()
+    _fm_top_s = " ".join(
+        str(v) for v in df.head(8).values.flatten()
+        if v is not None and str(v).strip().lower() not in ("", "nan", "none")
+    ).lower()
+    _fm_combined = f"{_fm_hdr_s} {_fm_top_s}"
+    _has_fm_abs_kw = bool(re.search(
+        r'(?:\babstract\s*[:：]|\bkey\s*words?\s*[:：]|摘\s*要\s*[:：]|关\s*键\s*词\s*[:：]|about\s+the\s+(?:first\s+)?author\s*[:：])',
+        _fm_combined,
+    ))
+    if _has_fm_abs_kw:
+        _fm_non_empty = [
+            str(v).strip() for v in df.values.flatten()
+            if v is not None and str(v).strip().lower() not in ("", "nan", "none")
+        ]
+        _fm_sci_ratio = (
+            sum(1 for v in _fm_non_empty if _SCI_DATA_CELL_RE.match(_norm_sci_cell(v))) / len(_fm_non_empty)
+            if _fm_non_empty else 0.0
+        )
+        _fm_has_affil = bool(re.search(
+            r'(?:\buniversity\b|\binstitute\b|\bacademy\b|\blaboratory\b|\bdepartment\b|\bministry\b|研究所|学院|大学|重点实验室)',
+            _fm_combined,
+        ))
+        if _fm_sci_ratio < 0.12 and (df.shape[1] >= 6 or _fm_has_affil):
+            return True
     # 摘要页引文卡片 / PDF 查看器元信息 UI / 附件列表框
     bib_card_hits = len(
         {"title", "authors", "journal", "volume", "issue", "date", "pages", "published date", "doi", "publisher"}
@@ -1567,16 +2387,14 @@ def is_metadata_table(df):
                 return True
 
     header_col_strs = [str(c).strip() for c in df.columns]
-    has_prose_headers = any(
-        (len(sub) > 18 and re.search(r'[\u4e00-\u9fa5]{6,}', sub)) or
-        re.search(r'(?:进行了|分析在|根据|由于|表明|可以|可知|显示|其中|本次研究|实验室完|测试过程|目前尚不)', c)
-        for c in header_col_strs
-        for sub in (c.split('_') if '_' in c else [c])
-    )
     valid_summary_kws = [
-        '矿床', '年龄', '阶段', '样品', '矿物', '方法', '层位', '同位素', '特征', '年代', '定年',
-        'deposit', 'age', 'sample', 'mineral', 'method', 'isotope', 'stage', 'dating',
+        '矿床', '矿段', '矿区', '矿体', '年龄', '阶段', '样品', '样号', '矿物', '方法', '层位', '同位素', '特征', '年代', '定年',
+        '地质', '地点', '蚀变', '围岩', '岩矿', '岩性', '测试对象', '测温', '包裹体', '测点', '点号', '元素', '氧化',
+        '成矿', '期次', '名称', '坐标', '规模', '产状', '构造', '分布', '厚度', '脉体', '组合', '工作量', '工作项目',
+        'deposit', 'age', 'sample', 'mineral', 'method', 'isotope', 'stage', 'dating', 'spot', 'lithology',
+        'alteration', 'element', 'inclusion', 'ore', 'host rock', 'no.',
         'summary', 'comparison', 'parameter', 'variable', 'definition', 'property', 'value', 'type', 'category', 'description', 'unit',
+        'condition', 'conditions', 'temperature', 'pressure', 'assemblage', 'characteristic', 'composition', 'feature', 'location', 'occurrence', 'physicochemical',
         '指标', '参数', '变量', '对比', '属性', '类型', '结果', '实验', '模型', '定义', '说明', '描述', '单位'
     ]
     try:
@@ -1587,18 +2405,42 @@ def is_metadata_table(df):
     except Exception:
         pass
 
+    def _split_header_parts(c_str: str):
+        return [p.strip() for p in re.split(r'\s*>\s*|_', c_str) if p.strip()]
+
+    has_prose_headers = any(
+        bool(re.search(r'(?:进行了|分析在|根据|由于|表明|可以|可知|显示|其中|本次研究|实验室完|测试过程|目前尚不|方面的研究|通常是|这些矿床)', sub))
+        or ('。' in sub)
+        or (len(sub) > 30 and '，' in sub and not any(kw in sub.lower() for kw in valid_summary_kws))
+        for c in header_col_strs
+        for sub in (_split_header_parts(c) or [c])
+    )
+
     has_explicit_table_label = bool(
         hasattr(df, 'attrs') and (
             TABLE_LABEL_RE.search(str(df.attrs.get('label', '') or '')) or
             TABLE_LABEL_RE.search(str(df.attrs.get('table_title', '') or ''))
         )
     )
-    is_valid_summary_table = (
-        has_explicit_table_label or (
-            not has_prose_headers and 
-            any(any(kw == sub.lower() or (kw in sub.lower() and len(sub) <= 12) for kw in valid_summary_kws) for c in header_col_strs for sub in (c.split('_') if '_' in c else [c]))
-        )
+    def _sub_matches_summary_kw(sub_s: str) -> bool:
+        sl = sub_s.strip().lower()
+        if not sl or len(sl) > 65:
+            return False
+        for kw in valid_summary_kws:
+            if kw == sl:
+                return True
+            if kw.isascii():
+                if re.search(r'\b' + re.escape(kw) + r'\b', sl):
+                    return True
+            elif kw in sl:
+                return True
+        return False
+
+    is_col_summary_table = (
+        not has_prose_headers
+        and any(_sub_matches_summary_kw(sub) for c in header_col_strs for sub in (_split_header_parts(c) or [c]))
     )
+    is_valid_summary_table = has_explicit_table_label or is_col_summary_table
 
     # 统计元数据列命中数（需多特征共现或强特征命中，防止单列 DOI/被引 误杀文献计量表）
     strong_metadata_hits = 0
@@ -1606,11 +2448,19 @@ def is_metadata_table(df):
     strong_metadata_kws = {"收稿日期", "基金项目", "作者简介", "通信作者", "通讯作者", "中图分类号", "文献标志码", "文献标识码", "文章编号", "同方知网", "link.cnki.net", "kns.cnki.net", "以下是您获得的URL地址"}
     
     for col in df.columns:
-        col_str = str(col).lower().strip()
+        col_str = _normalize_meta_text(col).lower()
         for kw in metadata_keywords:
             if kw in col_only_keywords:
-                if kw in ("参考文献", "references", "reference") and (col_str == kw or col_str.startswith(kw)) and not is_valid_summary_table and df.shape[1] <= 2:
-                    return True
+                if kw in ("参考文献", "references", "reference") and (col_str == kw or col_str.startswith(kw)) and not is_col_summary_table:
+                    if df.shape[1] <= 2:
+                        return True
+                    _ref_txt = _normalize_meta_text(" ".join(str(v) for v in df.values.flatten() if v is not None and str(v) != 'nan'))
+                    _ref_sci_cnt = sum(1 for v in df.values.flatten() if v is not None and _SCI_DATA_CELL_RE.match(_norm_sci_cell(_normalize_meta_text(v))))
+                    if _ref_sci_cnt / max(1, df.size) < 0.12 and (
+                        len(re.findall(r'\[\d+\]|\b(?:19|20)\d{2}\b|doi\.org', _ref_txt, re.I)) >= 3
+                        or not has_explicit_table_label
+                    ):
+                        return True
                 continue
             if kw.isascii():
                 hit = bool(re.search(r'\b' + re.escape(kw) + r'\b', col_str))
@@ -1648,58 +2498,100 @@ def is_metadata_table(df):
             if any(kw in first_row_str for kw in ['fig.', 'figure', '图', 'table 1.', 'table 2.', 'table 3.']):
                 return True
 
-    # 3d. 过滤无编号文献列表 / 参考文献段落（Harvard 格式等）
-    # 识别包含 ±、区间 –/-、不等号 <、百分号/千分号的科学数值，避免把带文献列的同位素/矿床汇总表误判为 References
-    all_table_text = " ".join(str(v) for v in df.values.flatten() if v is not None and str(v) != 'nan').translate(str.maketrans('０１２３４５６７８９', '0123456789'))
-    year_citations = len(re.findall(r'\b(?:19|20)\d{2}\b', all_table_text))
-    et_al_hits = len(re.findall(r'\b(?:et\s+al\.|pp\.|vol\.|journal|thesis|dissertation)\b', all_table_text, re.IGNORECASE))
-    if (year_citations >= 5 or et_al_hits >= 3 or '参考文献' in all_table_text) and len(df) >= 4 and not is_valid_summary_table and df.shape[1] <= 3:
-        sci_num_re = re.compile(r'^(?:[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~至]\s*[-+]?\d+(?:\.\d+)?)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C)?)$', re.IGNORECASE)
-        numeric_count = sum(1 for v in df.values.flatten() if v is not None and sci_num_re.match(str(v).strip()))
-        num_ratio = numeric_count / max(1, df.size)
-        if num_ratio < 0.15:
+    has_col_summary_kw = is_col_summary_table
+    # 3d. 过滤无编号文献列表 / 参考文献段落及资助-作者简介框（含全角字符与宽表多列引文块）
+    all_table_text = _normalize_meta_text(" ".join(
+        [str(c) for c in df.columns if c is not None]
+        + [str(v) for v in df.values.flatten() if v is not None and str(v) != 'nan']
+    ))
+    all_table_low = all_table_text.lower()
+    sci_num_re = re.compile(r'^(?:[<>≤≥±~]?\s*[-+]?\d+(?:\.\d+)?(?:\s*(?:[±/–\-~至]\s*[-+]?\d+(?:\.\d+)?)?)?\s*(?:[%‰]|ppm|ppb|wt%|Ma|Ga|ka|°C)?)$', re.IGNORECASE)
+    _meta_non_empty = [_normalize_meta_text(v) for v in df.values.flatten() if v is not None and str(v).strip().lower() not in ('', 'nan', 'none')]
+    numeric_count = sum(1 for v in _meta_non_empty if sci_num_re.match(_norm_sci_cell(v)))
+    num_ratio = numeric_count / max(1, len(_meta_non_empty))
+
+    if not has_col_summary_kw and num_ratio < 0.12:
+        has_fund_grant = bool(re.search(r'(?:国家自然科学基金|重点项目|科研项目|联合资助|基金资助|资助项目)', all_table_text))
+        has_author_email = bool(re.search(r'(?:e-?mail\s*[:：]|@[\w.\-]+)', all_table_low))
+        bio_terms = sum(
+            1 for bt in ('博士', '硕士', '教授', '副教授', '研究员', '高级工程师', '工程师', '研究方向', '工作方向', '年生', '出生')
+            if bt in all_table_text
+        )
+        if (has_fund_grant and (has_author_email or bio_terms >= 1 or '资助' in all_table_text)) or (has_author_email and bio_terms >= 2):
             return True
 
-    # 3e. 数值占比与多列散文检查：纯文字定性描述段落误判为表格（全面支持中文双栏正文与英文长句）
-    if has_prose_headers and not is_valid_summary_table:
+    year_citations = len(re.findall(r'\b(?:19|20)\d{2}\b', all_table_text))
+    et_al_hits = len(re.findall(r'\b(?:et\s+al\.|pp\.|vol\.|journal|thesis|dissertation|p\.\s*\d+|sssr|geophys\.|v\.\s*\d+)\b', all_table_text, re.IGNORECASE))
+    bib_bracket_hits = sum(
+        1 for v in _meta_non_empty
+        if re.match(r'^\s*\[\d+\]\s*[A-Za-z\u4e00-\u9fff]', v)
+    ) + sum(
+        1 for c in df.columns
+        if c is not None and re.match(r'^\s*\[\d+\]\s*[A-Za-z\u4e00-\u9fff]', _normalize_meta_text(c))
+    )
+    if (year_citations >= 5 or et_al_hits >= 3 or bib_bracket_hits >= 3 or '参考文献' in all_table_text) and not has_col_summary_kw and (
+        (len(df) >= 4 and df.shape[1] <= 3)
+        or (len(df) >= 2 and df.shape[1] <= 4 and et_al_hits >= 3 and year_citations >= 3)
+        or (len(df) >= 2 and df.shape[1] <= 3 and year_citations >= 6 and ('doi.org' in all_table_low or 'http' in all_table_low or et_al_hits >= 1))
+        or (len(df) >= 3 and num_ratio < 0.10 and year_citations >= 4 and (et_al_hits >= 2 or bib_bracket_hits >= 2 or 'doi.org' in all_table_low))
+    ):
+        if (numeric_count / max(1, df.size)) < 0.15:
+            return True
+
+    # 3e. 数值占比与多列散文/论文署名块检查：纯文字定性描述段落或稀疏作者署名伪表拦截
+    total_cells = 0
+    numeric_cells = 0
+    long_prose_cells = 0
+    for val in df.values.flatten():
+        if val is None:
+            continue
+        val_str = _normalize_meta_text(val)
+        if not val_str or val_str.lower() == 'nan':
+            continue
+        total_cells += 1
+        is_cn_prose = (
+            any(p in val_str for p in ['。', '！', '？']) or
+            ('；' in val_str and not re.search(r'\d', val_str)) or
+            bool(re.search(r'(?:进行了|分析在|根据|由于|表明|可以|可知|显示|其中|本次研究|实验室完|测试过程|目前尚不|方面的研究|通常是|这些矿床|综上所述)', val_str)) or
+            (not is_col_summary_table and len(val_str) > 45 and '，' in val_str and bool(re.search(r'[\u4e00-\u9fa5]', val_str))) or
+            (not is_col_summary_table and len(val_str) > 55 and re.search(r'[\u4e00-\u9fa5]{24,}', val_str))
+        )
+        is_en_prose = (len(val_str) > 30 and ' ' in val_str and ('.' in val_str or ';' in val_str))
+        if is_cn_prose or is_en_prose:
+            long_prose_cells += 1
+        if re.search(r'[-+]?\d+(?:[.\-–～~±]\d+)?\s*(?:Ma|Ga|ka|ppm|ppb|‰|％|%|°C|bar|kbar|Mpa|Gpa)?', val_str):
+            if re.search(r'\d+(?:\.\d+)?', val_str):
+                numeric_cells += 1
+
+    numeric_ratio = (numeric_cells / total_cells) if total_cells > 0 else 0.0
+    prose_ratio = (long_prose_cells / total_cells) if total_cells > 0 else 0.0
+
+    if has_prose_headers and not is_col_summary_table and numeric_ratio < 0.25:
         return True
 
-    if df.shape[0] >= 3 and df.shape[1] >= 2:
-        total_cells = 0
-        numeric_cells = 0
-        long_prose_cells = 0
-        for val in df.values.flatten():
-            if val is None:
-                continue
-            val_str = str(val).strip()
-            if not val_str or val_str == 'nan':
-                continue
-            total_cells += 1
-            # 判定长句/正文散文单元格（排除顿号、地质类型名词短语，精准锁定连贯叙述句）
-            is_cn_prose = (
-                any(p in val_str for p in ['。', '；', '！', '？']) or
-                (len(val_str) > 25 and '，' in val_str) or
-                bool(re.search(r'(?:进行了|分析在|根据|由于|表明|可以|可知|显示|其中|本次研究|实验室完|测试过程|目前尚不)', val_str)) or
-                (len(val_str) > 30 and re.search(r'[\u4e00-\u9fa5]{15,}', val_str))
-            )
-            is_en_prose = (len(val_str) > 30 and ' ' in val_str and ('.' in val_str or ';' in val_str))
-            if is_cn_prose or is_en_prose:
-                long_prose_cells += 1
-            if re.search(r'[-+]?\d+(?:[.\-–～~±]\d+)?\s*(?:Ma|Ga|ka|ppm|ppb|‰|％|%|°C|bar|kbar|Mpa|Gpa)?', val_str):
-                if re.search(r'\d+(?:\.\d+)?', val_str):
-                    numeric_cells += 1
-        if total_cells > 0:
-            numeric_ratio = numeric_cells / total_cells
-            prose_ratio = long_prose_cells / total_cells
-            if not is_valid_summary_table:
-                if prose_ratio >= 0.40 and (numeric_ratio < 0.15 or df.shape[1] <= 2):
-                    return True
-                if prose_ratio > 0.25 and numeric_ratio < 0.15:
-                    return True
-            elif prose_ratio >= 0.80 and numeric_ratio == 0 and df.shape[1] <= 2 and not has_explicit_table_label:
+    # 拦截作者署名/期刊引文宽表误吸（如 5TQGQI5D/表1: 多列稀疏矩阵含期刊名/单位/大量逗号署名且数值稀少）
+    placeholder_hdr_cnt = sum(
+        1 for c in header_col_strs
+        if not c or c.isdigit() or re.match(r'^(?:Unnamed:\s*\d+|Col_?\d+|Column_?\d+)$', c, re.IGNORECASE)
+    )
+    comma_name_hdr_cnt = sum(1 for c in header_col_strs if c.endswith(',') or re.match(r'^[A-Za-z\-]+,?\s*\d*$', c))
+    if df.shape[1] >= 6 and numeric_ratio < 0.15 and (
+        (placeholder_hdr_cnt / max(1, df.shape[1])) >= 0.40
+        or (comma_name_hdr_cnt >= 4 and (df.notna().sum().sum() / max(1, df.size)) < 0.30)
+    ):
+        if any(k in all_table_text.lower() for k in ('geology in china', 'acta petrologica', 'ore geology', 'university', 'institute', '大学', '研究所', '学院')):
+            return True
+
+    if df.shape[0] >= 3 and df.shape[1] >= 2 and total_cells > 0:
+        if not is_col_summary_table:
+            if prose_ratio >= 0.40 and (numeric_ratio < 0.15 or df.shape[1] <= 2):
                 return True
-            named_cols = [c for c in df.columns if str(c).strip() and not str(c).strip().isdigit() and not str(c).startswith('Col') and not str(c).startswith('Unnamed') and not str(c).startswith('_')]
-            if len(named_cols) == 0 and prose_ratio > 0.20 and numeric_ratio < 0.15:
+            if prose_ratio > 0.25 and numeric_ratio < 0.15:
+                return True
+        elif prose_ratio >= 0.80 and numeric_ratio == 0 and df.shape[1] <= 2 and not has_explicit_table_label:
+            return True
+        named_cols = [c for c in df.columns if str(c).strip() and not str(c).strip().isdigit() and not re.match(r'^Col_?\d+$', str(c).strip(), re.I) and not str(c).startswith('Unnamed') and not str(c).startswith('_')]
+        if len(named_cols) == 0 and prose_ratio > 0.20 and numeric_ratio < 0.15:
                 return True
 
     # 2. Check first few rows (多特征共现与强特征命中，防止单行粘连页脚误杀多行真实数据表)
@@ -1943,3 +2835,9 @@ def is_anti_bot_blocked(title: str = "", html_or_text: str = "") -> bool:
         return False
 
     return any(marker in raw_head for marker in _ANTI_BOT_MARKERS)
+
+
+def is_valid_xlsx_filename(filename: str) -> bool:
+    """Return True for genuine .xlsx workbooks, skipping Office (~$) locks and macOS AppleDouble (._) files."""
+    base = os.path.basename(str(filename or ""))
+    return base.lower().endswith(".xlsx") and not base.startswith("~$") and not base.startswith("._")

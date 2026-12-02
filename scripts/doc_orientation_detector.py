@@ -676,6 +676,43 @@ def detect_crop_orientation(
             pass
 
     # Track 2: 视觉模型轨 (针对局部稀疏表格切图，保留方差导向滑动窗口裁剪以抓取关键线条)
+    if detector is None:
+        if crop_img is None:
+            return {
+                "detected_angle": 0,
+                "correction_angle": 0,
+                "confidence": 0.0,
+                "margin": 0.0,
+                "needs_rotation": False,
+                "source": "blank_crop_skip",
+            }
+        try:
+            _gray = crop_img.convert("L") if hasattr(crop_img, "convert") else None
+            if _gray is not None:
+                _w, _h = _gray.size
+                _lo, _hi = _gray.getextrema()
+                if (_hi - _lo) < 8 or min(_w, _h) < 32:
+                    return {
+                        "detected_angle": 0,
+                        "correction_angle": 0,
+                        "confidence": 0.0,
+                        "margin": 0.0,
+                        "needs_rotation": False,
+                        "source": "blank_crop_skip",
+                    }
+            elif np is not None:
+                _arr = np.asarray(crop_img)
+                if _arr.size == 0 or min(_arr.shape[:2]) < 32 or float(np.ptp(_arr)) < 8.0:
+                    return {
+                        "detected_angle": 0,
+                        "correction_angle": 0,
+                        "confidence": 0.0,
+                        "margin": 0.0,
+                        "needs_rotation": False,
+                        "source": "blank_crop_skip",
+                    }
+        except Exception:
+            pass
     det = detector or get_orientation_detector()
     if not det.is_available():
         return {

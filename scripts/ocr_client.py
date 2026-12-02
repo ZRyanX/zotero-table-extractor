@@ -46,9 +46,9 @@ except ImportError:
     Image = None
 
 try:
-    from .common import load_config, clean_text, clean_latex_and_ocr, TABLE_LABEL_RE, format_table_label
+    from .common import load_config, clean_text, clean_latex_and_ocr, TABLE_LABEL_RE, format_table_label, table_labels_equivalent
 except ImportError:
-    from common import load_config, clean_text, clean_latex_and_ocr, TABLE_LABEL_RE, format_table_label
+    from common import load_config, clean_text, clean_latex_and_ocr, TABLE_LABEL_RE, format_table_label, table_labels_equivalent
 
 try:
     from .table_postprocess import parse_structured_vlm_content, should_promote_first_row, is_default_or_unnamed_columns, read_html_preserving_text
@@ -902,15 +902,15 @@ def extract_mineru_structured_archive(archive_input: Any) -> List[pd.DataFrame]:
                 fmt_l2 = format_table_label(l2) if l2 else None
 
                 # 0. 明确表号冲突：若两者均具有明确且不同的表号（如 Table 1 vs Table 2），绝非同一张表
-                if fmt_l1 and fmt_l2 and fmt_l1 != fmt_l2:
+                if fmt_l1 and fmt_l2 and not table_labels_equivalent(fmt_l1, fmt_l2):
                     return False
 
                 # 若两表处于明确不同的页面，绝非同一张表
                 if p1 is not None and p2 is not None and p1 != p2:
                     return False
 
-                # 1. 明确表号相同
-                if fmt_l1 and fmt_l2 and fmt_l1 == fmt_l2:
+                # 1. 明确表号相同（含中英文双语等价表号 Table 5 vs 表5）
+                if fmt_l1 and fmt_l2 and table_labels_equivalent(fmt_l1, fmt_l2):
                     return True
 
                 # 2. 同页且空间 IoU 高 (统一归一化为 0-1000 坐标系后再计算 IoU，杜绝 points 与 norm_1000 混淆误删)
@@ -1762,6 +1762,9 @@ class MinerUCLIClient:
         if not self.is_available():
             return {"success": False, "error": "mineru-open-api binary not found", "dfs": [], "markdown": ""}
 
+        if cancel_event is not None and cancel_event.is_set():
+            return {"success": False, "error": "cancelled", "dfs": [], "markdown": ""}
+
         if not os.path.exists(file_path) and not file_path.startswith(("http://", "https://")):
             return {"success": False, "error": f"File not found: {file_path}", "dfs": [], "markdown": ""}
 
@@ -1912,6 +1915,9 @@ class MinerUCLIClient:
         """
         if not self.is_available():
             return {"success": False, "error": "mineru-open-api binary not found", "dfs": [], "markdown": ""}
+
+        if cancel_event is not None and cancel_event.is_set():
+            return {"success": False, "error": "cancelled", "dfs": [], "markdown": ""}
 
         if not os.path.exists(file_path) and not file_path.startswith(("http://", "https://")):
             return {"success": False, "error": f"File not found: {file_path}", "dfs": [], "markdown": ""}
@@ -2245,10 +2251,17 @@ def call_mineru_api(
     eff_page_ranges = None if used_phys_subset else page_ranges
     remap_target = mineru_subset_pages if used_phys_subset else page_ranges
 
-    slot_wait = min(15.0, max(2.0, float(timeout) * 0.25))
+    _api_t0 = time.monotonic()
+    _total_timeout_s = max(1.0, float(timeout))
+    slot_wait = min(15.0, max(2.0, _total_timeout_s * 0.25))
     mineru_slot = _CrossProcessMinerUSlot(config=config, wait_timeout=slot_wait, cancel_event=cancel_event)
     mineru_slot.__enter__()
     try:
+        _rem_after_slot = _total_timeout_s - (time.monotonic() - _api_t0)
+        if _rem_after_slot <= 1.0:
+            print("[MinerU] 等待并发槽位后剩余预算不足，跳过本次调用")
+            return ""
+        _cli_timed_out = False
         if should_try_cli:
             cli_client = MinerUCLIClient(
                 cli_path=config.get("MINERU_CLI_PATH"),
@@ -2257,13 +2270,14 @@ def call_mineru_api(
             )
             try:
                 print("[MinerU] 检测到 mineru-open-api CLI，通过官方 CLI 抽取 Markdown...")
+                _cli_budget = max(1, int(_rem_after_slot)) if _rem_after_slot >= 1.0 else _rem_after_slot
                 used_flash = False
                 if not token and allow_flash and isinstance(eff_file_path, str) and os.path.exists(eff_file_path) and os.path.getsize(eff_file_path) <= 10 * 1024 * 1024:
                     used_flash = True
                     cli_res = cli_client.flash_extract(
                         file_path=eff_file_path,
                         page_ranges=eff_page_ranges,
-                        timeout=timeout,
+                        timeout=_cli_budget,
                         cancel_event=cancel_event,
                         is_ocr=need_ocr,
                     )
@@ -2273,7 +2287,7 @@ def call_mineru_api(
                         formats="json,md",
                         page_ranges=eff_page_ranges,
                         model=cfg_model,
-                        timeout=timeout,
+                        timeout=_cli_budget,
                         cancel_event=cancel_event,
                         is_ocr=need_ocr,
                     )
@@ -2300,6 +2314,10 @@ def call_mineru_api(
                 elif cli_res.get("error") == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
                     print("[MinerU CLI] 任务已取消，终止执行")
                     return ""
+                elif "timeout" in str(cli_res.get("error") or "").lower():
+                    _cli_timed_out = True
+                    print(f"[MinerU CLI] 执行超时 ({cli_res.get('error')})，跳过重复 REST 提交以免耗尽预算")
+                    return ""
                 elif cli_mode in ("cli", "true", "1"):
                     print(f"[MinerU CLI] 任务未成功 (强制 CLI 模式): {cli_res.get('error')}")
                     return ""
@@ -2312,7 +2330,11 @@ def call_mineru_api(
                     raise e_cli
                 print(f"[MinerU CLI] 运行异常: {e_cli}，自动平滑回退至官方 Python REST API...")
 
-        if cancel_event is not None and cancel_event.is_set():
+        if _cli_timed_out or (cancel_event is not None and cancel_event.is_set()):
+            return ""
+        _rest_rem = _total_timeout_s - (time.monotonic() - _api_t0)
+        if _rest_rem < 5.0 and should_try_cli:
+            print(f"[MinerU] CLI 回退后剩余预算不足 ({_rest_rem:.1f}s)，跳过重复 REST 提交")
             return ""
 
         client = MinerUClient(api_key=token, api_base=api_base)
@@ -2324,7 +2346,8 @@ def call_mineru_api(
         task_id = client.submit_task(eff_file_path, **submit_kwargs)
         if not task_id:
             return ""
-        poll_res = client.poll_task(task_id, timeout=timeout, cancel_event=cancel_event)
+        _poll_timeout = max(1, int(_rest_rem)) if _rest_rem >= 1.0 else max(1, int(_total_timeout_s))
+        poll_res = client.poll_task(task_id, timeout=_poll_timeout, cancel_event=cancel_event)
         if not poll_res.get("success"):
             return ""
         poll_data = poll_res.get("data", {})
@@ -2440,10 +2463,17 @@ def call_mineru_structured_api(
     eff_page_ranges = None if used_phys_subset else page_ranges
     remap_target = mineru_subset_pages if used_phys_subset else page_ranges
 
-    slot_wait = min(15.0, max(2.0, float(timeout) * 0.25))
+    _api_t0 = time.monotonic()
+    _total_timeout_s = max(1.0, float(timeout))
+    slot_wait = min(15.0, max(2.0, _total_timeout_s * 0.25))
     mineru_slot = _CrossProcessMinerUSlot(config=config, wait_timeout=slot_wait, cancel_event=cancel_event)
     mineru_slot.__enter__()
     try:
+        _rem_after_slot = _total_timeout_s - (time.monotonic() - _api_t0)
+        if _rem_after_slot <= 1.0:
+            print("[MinerU] 等待并发槽位后剩余预算不足，跳过本次结构化调用")
+            return []
+        _cli_timed_out = False
         if should_try_cli:
             cli_client = MinerUCLIClient(
                 cli_path=config.get("MINERU_CLI_PATH"),
@@ -2452,13 +2482,14 @@ def call_mineru_structured_api(
             )
             try:
                 print("[MinerU] 检测到 mineru-open-api CLI，通过官方 CLI 执行结构化抽取（免去手动上传、轮询与解压）...")
+                _cli_budget = max(1, int(_rem_after_slot)) if _rem_after_slot >= 1.0 else _rem_after_slot
                 used_flash = False
                 if not token and allow_flash and isinstance(eff_file_path, str) and os.path.exists(eff_file_path) and os.path.getsize(eff_file_path) <= 10 * 1024 * 1024:
                     used_flash = True
                     cli_res = cli_client.flash_extract(
                         file_path=eff_file_path,
                         page_ranges=eff_page_ranges,
-                        timeout=timeout,
+                        timeout=_cli_budget,
                         cancel_event=cancel_event,
                         is_ocr=need_ocr,
                     )
@@ -2468,7 +2499,7 @@ def call_mineru_structured_api(
                         formats="json,md",
                         page_ranges=eff_page_ranges,
                         model=cfg_model,
-                        timeout=timeout,
+                        timeout=_cli_budget,
                         cancel_event=cancel_event,
                         is_ocr=need_ocr,
                     )
@@ -2490,6 +2521,10 @@ def call_mineru_structured_api(
                 elif cli_res.get("error") == "cancelled" or (cancel_event is not None and cancel_event.is_set()):
                     print("[MinerU CLI] 任务已取消，终止执行")
                     return []
+                elif "timeout" in str(cli_res.get("error") or "").lower():
+                    _cli_timed_out = True
+                    print(f"[MinerU CLI] 执行超时 ({cli_res.get('error')})，跳过重复 REST 提交以免耗尽预算")
+                    return []
                 elif cli_mode in ("cli", "true", "1"):
                     print(f"[MinerU CLI] 任务未成功 (强制 CLI 模式): {cli_res.get('error')}")
                     return []
@@ -2502,7 +2537,11 @@ def call_mineru_structured_api(
                     raise e_cli
                 print(f"[MinerU CLI] 运行异常: {e_cli}，自动平滑回退至官方 Python REST API...")
 
-        if cancel_event is not None and cancel_event.is_set():
+        if _cli_timed_out or (cancel_event is not None and cancel_event.is_set()):
+            return []
+        _rest_rem = _total_timeout_s - (time.monotonic() - _api_t0)
+        if _rest_rem < 5.0 and should_try_cli:
+            print(f"[MinerU] CLI 回退后剩余预算不足 ({_rest_rem:.1f}s)，跳过重复 REST 提交")
             return []
 
         client = MinerUClient(api_key=token, api_base=api_base)
@@ -2514,7 +2553,8 @@ def call_mineru_structured_api(
         task_id = client.submit_task(eff_file_path, **submit_kwargs)
         if not task_id:
             return []
-        poll_res = client.poll_task(task_id, timeout=timeout, cancel_event=cancel_event)
+        _poll_timeout = max(1, int(_rest_rem)) if _rest_rem >= 1.0 else max(1, int(_total_timeout_s))
+        poll_res = client.poll_task(task_id, timeout=_poll_timeout, cancel_event=cancel_event)
         if not poll_res.get("success"):
             return []
         return _remap_mineru_subset_dfs(

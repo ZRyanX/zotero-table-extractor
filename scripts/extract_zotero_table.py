@@ -72,17 +72,19 @@ except ImportError:
 
 # Split-out helpers
 try:
-    from .common import format_table_label, is_supplementary
+    from .common import format_table_label, is_supplementary, is_valid_xlsx_filename, table_labels_equivalent
     from .table_postprocess import parse_structured_vlm_content
     from .excel_export import make_safe_filename, save_tables_to_excel
     from .pdf_tables import get_page_effective_rotation, export_crops_to_excel, bake_pdf_rotations
     from .pdf_table_extractor import extract_tables_from_pdf
 except ImportError:
     try:
-        from common import format_table_label, is_supplementary
+        from common import format_table_label, is_supplementary, is_valid_xlsx_filename, table_labels_equivalent
     except ImportError:
         format_table_label = lambda x: str(x).strip() if x else ""
         is_supplementary = lambda x: False
+        is_valid_xlsx_filename = lambda f: os.path.basename(str(f or "")).lower().endswith(".xlsx") and not os.path.basename(str(f or "")).startswith(("~$", "._"))
+        table_labels_equivalent = lambda a, b: bool(a and b and format_table_label(a).lower() == format_table_label(b).lower())
     from table_postprocess import parse_structured_vlm_content
     from excel_export import make_safe_filename, save_tables_to_excel
     from pdf_tables import get_page_effective_rotation, export_crops_to_excel, bake_pdf_rotations
@@ -120,7 +122,12 @@ def scan_pdf_table_expected_labels(pdf_path: str) -> Tuple[Set[str], int]:
                     lbl = d.get('label')
                     if lbl:
                         labels.add(format_table_label(lbl))
-        if labels:
+        if not labels:
+            # 当 scan_pdf_table_declarations 对真实 PDF 经严格正文过滤后合法返回空字典 {} 时，
+            # 严禁回退至无上下文过滤的全文正则扫表（防止把正文引用或参考标题误认为存在漏表）。
+            if os.path.exists(pdf_path):
+                return set(), 0
+        else:
             # 合并中英文双语同号声明（如同一篇论文同时出现“表1”与“Table 1”）
             deduped = set()
             cn_nums = set()
@@ -559,7 +566,7 @@ def _trigger_zotero_sync(pdf_path, target_output, dfs, args):
             excel_files = [target_output]
         elif os.path.isdir(target_output):
             import glob
-            xlsxs = sorted(glob.glob(os.path.join(target_output, "*.xlsx")))
+            xlsxs = sorted(p for p in glob.glob(os.path.join(target_output, "*.xlsx")) if is_valid_xlsx_filename(p))
             if xlsxs:
                 excel_files = xlsxs
                 excel_target = xlsxs[0] if len(xlsxs) == 1 else xlsxs
@@ -856,11 +863,11 @@ def _merge_online_and_pdf_tables(online_list, pdf_list):
 
         matched_idx = None
         if fmt_p_lbl:
-            # 1. 显式表号精准匹配
+            # 1. 显式表号精准匹配（含中英文等价 Table N <-> 表N）
             for idx, o_df in enumerate(combined):
                 o_lbl = o_df.attrs.get('label') or o_df.attrs.get('table_title')
                 fmt_o_lbl = format_table_label(o_lbl) if o_lbl else None
-                if fmt_o_lbl and fmt_o_lbl == fmt_p_lbl:
+                if fmt_o_lbl and table_labels_equivalent(fmt_o_lbl, fmt_p_lbl):
                     matched_idx = idx
                     break
         else:
@@ -1046,10 +1053,20 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
     online_labels = set()
     online_skip_labels = set()
 
-    # 1. 先从 Zotero DB 补全轻量元数据（单文件 CLI 未传 --title 时避免误用含 "等"/"和" 的文件名做门控判定）
+    # 1. 先从 CLI 参数及 Zotero DB 补全轻量元数据（单文件 CLI 未传 --title 时避免误用含 "等"/"和" 的文件名做门控判定）
     effective_plan = dict(plan) if isinstance(plan, dict) else {}
+    for _ak in ('doi', 'title', 'url'):
+        _av = getattr(args, _ak, None)
+        if _av and isinstance(_av, str) and _av.strip() and not effective_plan.get(_ak):
+            effective_plan[_ak] = _av.strip()
+    _has_explicit_db = bool(getattr(args, 'db_path', None))
+    _need_zot_meta = (
+        (not effective_plan.get('title'))
+        or (_has_explicit_db and not effective_plan.get('item_type'))
+        or (not effective_plan.get('doi') and not effective_plan.get('url'))
+    )
     if not pdf_only and online is not None and isinstance(orig_pdf_path, str) and os.path.isfile(orig_pdf_path):
-        if not effective_plan.get('title') or not effective_plan.get('item_type'):
+        if _need_zot_meta:
             try:
                 try:
                     from .online.doi_resolver import get_zotero_item_metadata as _get_zot_meta
@@ -1524,6 +1541,9 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
 
     # 使用结构化提取管线（带全局时间预算护栏与在线保底回退）
     pdf_extracted = False
+    _local_pdf_timed_out = False
+    _local_pdf_failed = False
+    _local_pdf_ocr_ran = False
     if extract_tables_from_pdf is not None:
         import threading as _th_pdf_b
         try:
@@ -1603,6 +1623,7 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
             _pipe_th.join(timeout=local_pdf_budget_s + _grace_s)
 
             if _pipe_th.is_alive():
+                _local_pdf_timed_out = True
                 pdf_cancel_event.set()
                 _b_label = f"{int(local_pdf_budget_s)}s" if local_pdf_budget_s >= 1.0 else f"{local_pdf_budget_s:.2f}s"
                 try:
@@ -1652,6 +1673,11 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
                 raise _pipe_box["err"]
             else:
                 results, logs = _pipe_box["out"] or ([], [])
+                if any(
+                    any(tag in str(_lg) for tag in ("Step 3b", "Step 5", "PaddleOCR", "MinerU", "OCR"))
+                    for _lg in (logs or [])
+                ):
+                    _local_pdf_ocr_ran = True
 
             for log_line in logs:
                 print(f"  [Pipeline] {log_line}")
@@ -1673,13 +1699,16 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
             else:
                 print("[PDF] 结构化管线未提取到表格，尝试 OCR/切图备用管线...")
         except Exception as e:
+            _local_pdf_failed = True
             print(f"[PDF] 管线异常: {e}，尝试 OCR/切图备用管线...")
         finally:
             pdf_budget_timer.cancel()
             pdf_cancel_event.set()
 
-    # 当原生结构化管线不可用时，触发 OCR / 切图兜底回退（若 extract_tables_from_pdf 已带 OCR 兜底运行过则不再整本重复提交）
-    if not pdf_extracted and extract_tables_from_pdf is None:
+    # 当结构化管线不可用/异常/未运行 OCR 兜底（且未触发外层总预算超时）时，触发 OCR / 切图兜底回退
+    if not pdf_extracted and not _local_pdf_timed_out and (
+        extract_tables_from_pdf is None or _local_pdf_failed or not _local_pdf_ocr_ran
+    ):
         print("[PDF] 正在进入 PaddleOCR / PP-StructureV3 兜底切图回退管线...")
         if ocr_client:
             try:
@@ -1699,7 +1728,7 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
         try:
             import glob as _glob_sync
             _pre_xlsx_mtimes = (
-                {p: os.path.getmtime(p) for p in _glob_sync.glob(os.path.join(target_output, "*.xlsx"))}
+                {p: os.path.getmtime(p) for p in _glob_sync.glob(os.path.join(target_output, "*.xlsx")) if is_valid_xlsx_filename(p)}
                 if os.path.isdir(target_output) else {}
             )
             print("[PDF -> PP-StructureV3] 正在使用 PP-StructureV3 / 切图识别表格并导出 Excel...")
@@ -1717,7 +1746,7 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
                     if os.path.isfile(target_output):
                         _xlsx_cands = [target_output]
                     else:
-                        _all_xlsxs = sorted(_glob_sync.glob(os.path.join(target_output, "*.xlsx")))
+                        _all_xlsxs = sorted(p for p in _glob_sync.glob(os.path.join(target_output, "*.xlsx")) if is_valid_xlsx_filename(p))
                         _fresh_xlsxs = [
                             p for p in _all_xlsxs
                             if p not in _pre_xlsx_mtimes or os.path.getmtime(p) > _pre_xlsx_mtimes[p]

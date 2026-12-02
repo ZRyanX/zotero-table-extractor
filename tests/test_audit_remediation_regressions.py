@@ -491,6 +491,7 @@ class TestAuditRemediationRegressions(unittest.TestCase):
                  patch.object(pte, "extract_via_camelot", return_value=[]), \
                  patch.object(pte, "extract_via_img2table", return_value=[]), \
                  patch.object(pte, "extract_via_gmft", return_value=[]), \
+                 patch.object(pte, "extract_via_pymupdf4llm", return_value=[]), \
                  patch.object(pte, "extract_via_text_alignment", return_value=[]), \
                  patch.object(pte, "extract_via_rapid_table", return_value=[]), \
                  patch.object(pte, "extract_via_paddleocr_crops", return_value=[]), \

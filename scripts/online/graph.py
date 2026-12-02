@@ -1148,7 +1148,7 @@ def _filter_exportable_online_dfs(dfs):
     return kept
 
 
-def _race_candidates(candidates, cancel_event=None, authoritative_names=None, grace_timeout=6.0):
+def _race_candidates(candidates, cancel_event=None, authoritative_names=None, grace_timeout=6.0, partial_sinks=None):
     """
     并发执行一组候选抓取渠道，优先权威 XML/LaTeXML 全文数据源并取表格更完整的结果。
 
@@ -1184,6 +1184,25 @@ def _race_candidates(candidates, cancel_event=None, authoritative_names=None, gr
 
     while pending:
         if cancel_event is not None and cancel_event.is_set():
+            # Give in-flight authoritative XML/TDM threads a brief drain window to push already-parsed tables
+            if best_fast is None and any(p in auth_set for p in pending):
+                drain_end = _t.monotonic() + 1.5
+                while _t.monotonic() < drain_end and any(p in auth_set for p in pending):
+                    try:
+                        c_name, c_dfs, c_err = result_queue.get(timeout=0.25)
+                        pending.discard(c_name)
+                        if c_err is None and c_dfs:
+                            clean_c_dfs = _filter_exportable_online_dfs(c_dfs)
+                            if clean_c_dfs and (best_fast is None or len(clean_c_dfs) > len(best_fast[0])):
+                                best_fast = (clean_c_dfs, c_name)
+                    except _q.Empty:
+                        pass
+            if best_fast is None and partial_sinks:
+                for p_name, p_list in partial_sinks.items():
+                    if p_list:
+                        clean_p = _filter_exportable_online_dfs(list(p_list))
+                        if clean_p and (best_fast is None or len(clean_p) > len(best_fast[0])):
+                            best_fast = (clean_p, p_name)
             print("[Race] 收到取消信号，放弃剩余竞速渠道。")
             break
         wait_step = 0.5
@@ -1463,6 +1482,8 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
             ])
         )
 
+    _els_partial = []
+
     def _elsevier_xml():
         _els_doi = doi
         if not _els_doi and url:
@@ -1470,7 +1491,12 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
             if _pii_match:
                 _els_doi = _resolve_pii_to_doi(_pii_match.group(1).upper())
         if _els_doi:
-            return extract_tables_via_elsevier_api(_els_doi, table_idx, cancel_event=cancel_event)
+            try:
+                return extract_tables_via_elsevier_api(
+                    _els_doi, table_idx, cancel_event=cancel_event, partial_tables_out=_els_partial
+                )
+            except TypeError:
+                return extract_tables_via_elsevier_api(_els_doi, table_idx, cancel_event=cancel_event)
         return []
 
     def _impersonated(config=None):
@@ -1606,6 +1632,7 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
         cancel_event,
         authoritative_names=_tier1_auth,
         grace_timeout=_tier1_grace,
+        partial_sinks={"ElsevierXML": _els_partial} if _is_els_target else None,
     )
 
     history.append(f"general-tier1:{winner or 'none'}")

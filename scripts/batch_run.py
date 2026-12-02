@@ -159,7 +159,9 @@ def run_task(idx, total, folder, pdf_path, plan=None, online=False, sequential=F
 
     try:
         start_time = time.time()
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        _child_env = os.environ.copy()
+        _child_env.setdefault("AGENT_BRIDGE_DISABLED", "1")
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, env=_child_env, capture_output=True, text=True, timeout=timeout)
         elapsed = time.time() - start_time
 
         if res.returncode == 0:
@@ -223,7 +225,10 @@ def generate_batch_tasks(paper_tables_dir, pdf_records, resume=False, recheck=Fa
         has_xlsx = False
         if os.path.exists(folder_path) and os.path.isdir(folder_path):
             try:
-                has_xlsx = any(f.lower().endswith(".xlsx") and not f.startswith("~$") for f in os.listdir(folder_path))
+                _is_xlsx = common.is_valid_xlsx_filename if (common and hasattr(common, "is_valid_xlsx_filename")) else (
+                    lambda f: f.lower().endswith(".xlsx") and not f.startswith("~$") and not f.startswith("._")
+                )
+                has_xlsx = any(_is_xlsx(f) for f in os.listdir(folder_path))
             except Exception:
                 has_xlsx = False
 

@@ -9,14 +9,63 @@ excel_export.py — 表格 Excel 导出（自 extract_zotero_table.py 拆出）�
 import os
 import re
 import tempfile
+import zipfile
 
 import pandas as pd
 
 # Shared helpers (supplementary / metadata table filtering, label formatting)
 try:
-    from .common import is_supplementary, is_metadata_table, format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE
+    from .common import (
+        is_supplementary, is_metadata_table, is_table_low_quality,
+        format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_valid_xlsx_filename,
+        canonicalize_table_label_key, is_table_squeezed, is_font_garbled_dataframe, df_map,
+    )
 except ImportError:
-    from common import is_supplementary, is_metadata_table, format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE
+    from common import (
+        is_supplementary, is_metadata_table, is_table_low_quality,
+        format_table_label, TABLE_LABEL_PATTERN, TABLE_LABEL_RE, is_valid_xlsx_filename,
+        canonicalize_table_label_key, is_table_squeezed, is_font_garbled_dataframe, df_map,
+    )
+
+_ILLEGAL_XML_CHARS_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
+
+
+def _sanitize_excel_value(val):
+    """Strip XML 1.0 illegal control characters while preserving non-string scalars and legal whitespace."""
+    if isinstance(val, str):
+        return _ILLEGAL_XML_CHARS_RE.sub('', val)
+    return val
+
+
+def _sanitize_excel_df(df):
+    """Return a shallow-copied DataFrame with XML-illegal control characters removed from headers and cells."""
+    if df is None or not isinstance(df, pd.DataFrame):
+        return df
+    out = df.copy()
+    out.columns = [_sanitize_excel_value(c) if isinstance(c, str) else c for c in out.columns]
+    for idx in range(out.shape[1]):
+        col_series = out.iloc[:, idx]
+        if col_series.dtype == object or pd.api.types.is_string_dtype(col_series.dtype):
+            cleaned_vals = [_sanitize_excel_value(v) for v in col_series.tolist()]
+            if pd.api.types.is_string_dtype(col_series.dtype):
+                out.isetitem(idx, pd.Series(cleaned_vals, index=out.index, dtype=col_series.dtype))
+            else:
+                out.isetitem(idx, cleaned_vals)
+    if hasattr(df, 'attrs'):
+        out.attrs = dict(df.attrs)
+    return out
+
+
+def _is_valid_xlsx_archive(file_path: str) -> bool:
+    """Verify an .xlsx path is a non-empty valid ZIP container with [Content_Types].xml and a worksheet."""
+    try:
+        if not file_path or not os.path.isfile(file_path) or os.path.getsize(file_path) < 512:
+            return False
+        with zipfile.ZipFile(file_path, 'r') as zf:
+            names = set(zf.namelist())
+            return '[Content_Types].xml' in names and any(n.startswith('xl/worksheets/') for n in names)
+    except Exception:
+        return False
 
 # Table post-processing helpers
 try:
@@ -50,6 +99,7 @@ def format_academic_rich_text(val):
     if val is None or not isinstance(val, str):
         return val
 
+    val = _sanitize_excel_value(val)
     s = val.strip()
     if not s:
         return val
@@ -85,7 +135,9 @@ def format_academic_rich_text(val):
 
 
 def autofit_excel_columns(file_path, title=None, footnotes=None, sheet_footnotes=None):
-    """Auto-fit column widths in the output Excel sheet and ensure full macOS QuickLook / Office metadata compatibility."""
+    """Auto-fit column widths in the output Excel sheet atomically and ensure macOS QuickLook compatibility."""
+    auto_tmp = None
+    wb = None
     try:
         from openpyxl import load_workbook
         wb = load_workbook(file_path, rich_text=True)
@@ -94,7 +146,7 @@ def autofit_excel_columns(file_path, title=None, footnotes=None, sheet_footnotes
         wb.properties.creator = "Zotero Table Extractor"
         wb.properties.lastModifiedBy = "Zotero Table Extractor"
         if title:
-            wb.properties.title = str(title)[:100]
+            wb.properties.title = _sanitize_excel_value(str(title))[:100]
 
         if sheet_footnotes is None and footnotes is not None:
             if isinstance(footnotes, dict):
@@ -117,19 +169,27 @@ def autofit_excel_columns(file_path, title=None, footnotes=None, sheet_footnotes
                 notes_to_add = [notes_to_add]
 
             if notes_to_add:
-                existing_first_col = {str(row[0].value).strip() for row in sheet.iter_rows() if row and row[0].value is not None}
-                for fn in notes_to_add:
-                    if fn and str(fn).strip():
-                        fn_str = str(fn).strip()
-                        if fn_str not in existing_first_col:
-                            sheet.append([format_academic_rich_text(fn_str)])
-                            existing_first_col.add(fn_str)
+                _note_prefix_re = re.compile(r'^(?:Note|Notes|注|备注|说明|其中|单位|数据来源|资料来源|\*|†|‡)', re.IGNORECASE)
+                _looks_like_unprefixed_prose_dump = (
+                    sheet.max_row <= 3
+                    and len(notes_to_add) >= 3
+                    and not any(_note_prefix_re.match(str(fn).strip()) for fn in notes_to_add if fn)
+                    and sum(1 for fn in notes_to_add if fn and len(str(fn).strip()) > 30 and ('。' in str(fn) or '. ' in str(fn))) >= 2
+                )
+                if not _looks_like_unprefixed_prose_dump:
+                    existing_first_col = {str(row[0].value).strip() for row in sheet.iter_rows() if row and row[0].value is not None}
+                    for fn in notes_to_add:
+                        if fn and str(fn).strip():
+                            fn_str = _sanitize_excel_value(str(fn).strip())
+                            if fn_str not in existing_first_col:
+                                sheet.append([format_academic_rich_text(fn_str)])
+                                existing_first_col.add(fn_str)
 
             # 应用学术上下标富文本渲染并保护超长数字串
             for row in sheet.iter_rows():
                 for cell in row:
                     if cell.value is not None:
-                        val_str = str(cell.value).strip()
+                        val_str = _sanitize_excel_value(str(cell.value)).strip()
                         val_clean = val_str.lstrip('+-')
                         # 保护 > 15 位的超长整数/样号/条形码/ID 显式作为文本单元格存储 ('s')，杜绝 Excel IEEE 754 截断
                         if val_clean.isdigit() and len(val_clean) > 15:
@@ -138,9 +198,12 @@ def autofit_excel_columns(file_path, title=None, footnotes=None, sheet_footnotes
                             continue
 
                         if isinstance(cell.value, str):
-                            if getattr(cell, 'data_type', None) == 'f' or cell.value.startswith('='):
+                            clean_cell_val = _sanitize_excel_value(cell.value)
+                            if clean_cell_val is not cell.value:
+                                cell.value = clean_cell_val
+                            if getattr(cell, 'data_type', None) == 'f' or clean_cell_val.startswith('='):
                                 continue
-                            new_val = format_academic_rich_text(cell.value)
+                            new_val = format_academic_rich_text(clean_cell_val)
                             if new_val is not cell.value:
                                 cell.value = new_val
 
@@ -156,9 +219,32 @@ def autofit_excel_columns(file_path, title=None, footnotes=None, sheet_footnotes
                         for line in lines:
                             max_len = max(max_len, len(str(line)))
                 sheet.column_dimensions[col_letter].width = max(min(max_len + 3, 50), 10)
-        wb.save(file_path)
+        # Write via temp file + ZIP check so an openpyxl serialization error never truncates target to 279B
+        fd, auto_tmp = tempfile.mkstemp(
+            dir=os.path.dirname(os.path.abspath(file_path)),
+            suffix='.xlsx',
+            prefix='tbl_autofit_',
+        )
+        os.close(fd)
+        wb.save(auto_tmp)
+        wb.close()
+        wb = None
+        if not _is_valid_xlsx_archive(auto_tmp):
+            raise ValueError(f"Auto-fitted workbook validation failed for {file_path}")
+        os.replace(auto_tmp, file_path)
     except Exception as e:
         print(f"Warning: Failed to auto-fit column widths: {e}")
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+        if auto_tmp and os.path.exists(auto_tmp):
+            try:
+                os.remove(auto_tmp)
+            except Exception:
+                pass
 
 
 
@@ -222,8 +308,11 @@ def _write_table_atomic(df, path, title=None, footnotes=None):
     fd, temporary = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix='.xlsx', prefix='tbl_export_')
     os.close(fd)
     try:
-        df.to_excel(temporary, index=False)
+        clean_df = _sanitize_excel_df(df)
+        clean_df.to_excel(temporary, index=False)
         autofit_excel_columns(temporary, title=title, footnotes=footnotes)
+        if not _is_valid_xlsx_archive(temporary):
+            raise IOError(f"Generated workbook failed integrity check: {path}")
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
@@ -282,7 +371,7 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                     rej_export = raw_rej.copy()
                     if hasattr(rej_export, 'attrs') and 'rejected_raw_df' in rej_export.attrs:
                         rej_export.attrs = {k: v for k, v in rej_export.attrs.items() if k != 'rejected_raw_df'}
-                    rej_export.to_excel(rej_path, index=False)
+                    _sanitize_excel_df(rej_export).to_excel(rej_path, index=False)
                     autofit_excel_columns(rej_path)
                     print(f"Isolated paywall table to: {rej_path}")
                 except Exception as e_rej:
@@ -295,10 +384,21 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
         return False
 
     # 1. 预先合并跨页未命名续表/同名续表，避免未命名 1 行续表被 postprocess 当作空表过滤
-    merged_raw_dfs = merge_continuation_tables(active_dfs)
+    try:
+        merged_raw_dfs = merge_continuation_tables(active_dfs)
+    except Exception as e_merge:
+        print(f"[Export Warning] 跨页续表合并异常，保留未合并分表继续导出: {e_merge}")
+        merged_raw_dfs = active_dfs
+
+    skip_canon_keys = set()
+    if skip_labels:
+        for _sl in skip_labels:
+            _ck_sl = canonicalize_table_label_key(str(_sl))
+            if _ck_sl is not None:
+                skip_canon_keys.add(_ck_sl)
 
     cleaned_dfs = []
-    drop_stats = {"empty": 0, "supplementary": 0, "skip_labels": 0, "paywall": paywall_rej_count, "postprocess_empty": 0, "metadata": 0}
+    drop_stats = {"empty": 0, "supplementary": 0, "skip_labels": 0, "paywall": paywall_rej_count, "postprocess_empty": 0, "metadata": 0, "low_quality": 0}
     for df in merged_raw_dfs:
         if df is None or df.empty:
             drop_stats["empty"] += 1
@@ -312,10 +412,26 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
         if skip_labels and (label or title):
             check_label = format_table_label(label or title)
             safe_check = make_safe_filename(check_label)
-            if safe_check in skip_labels:
+            ck_check = canonicalize_table_label_key(check_label or label or title)
+            if safe_check in skip_labels or (ck_check is not None and ck_check in skip_canon_keys):
                 print(f"[Filter] 表格 {safe_check} 已由先前步骤提取，跳过以避免重复")
                 drop_stats["skip_labels"] += 1
                 continue
+        raw_garbled = is_font_garbled_dataframe(df)
+        raw_txt_joined = "\n".join(
+            [str(c) for c in getattr(df, 'columns', [])]
+            + [str(v) for v in df.values.flatten() if v is not None]
+        )
+        raw_c0_cnt = len(re.findall(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', raw_txt_joined))
+        raw_non_c0_garbled = is_font_garbled_dataframe(
+            df_map(df, lambda x: re.sub(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', '', x) if isinstance(x, str) else x)
+        ) if raw_c0_cnt >= 2 else raw_garbled
+        # 仅当原始表存在非 C0 字体坏损（PUA/FFFD/cid/ASCII 移位乱码），或 C0 控制符密度极高时前置过滤；
+        # 允许少量混入正常词中的 XML 非法控制符进入 postprocess_dataframe 执行透明清洗。
+        if raw_non_c0_garbled or (raw_c0_cnt >= 6 and (raw_c0_cnt / max(1, len(raw_txt_joined))) >= 0.12):
+            print(f"[Filter] 过滤字体损坏/乱码伪表: {title or label or '未命名'}")
+            drop_stats["low_quality"] += 1
+            continue
         proc = postprocess_dataframe(df, headers, preserve_scripts=True)
         if proc is not None and proc.attrs.get('rejected_reason') == 'paywall':
             raw_rej = proc.attrs.get('rejected_raw_df', df)
@@ -326,7 +442,7 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                 paywall_rej_count += 1
                 rej_path = os.path.join(rej_dir, f"paywall_table_{paywall_rej_count}.xlsx")
                 try:
-                    rej_export = raw_rej.copy()
+                    rej_export = _sanitize_excel_df(raw_rej.copy())
                     if hasattr(rej_export, 'attrs') and 'rejected_raw_df' in rej_export.attrs:
                         rej_export.attrs = {k: v for k, v in rej_export.attrs.items() if k != 'rejected_raw_df'}
                     rej_export.to_excel(rej_path, index=False)
@@ -338,9 +454,40 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
             continue
 
         if proc is not None and not proc.empty:
+            _has_nonempty_body = any(
+                v is not None and str(v).strip() and str(v).strip().lower() not in ('nan', 'none')
+                for v in proc.values.flatten()
+            )
+            if not _has_nonempty_body:
+                drop_stats["postprocess_empty"] += 1
+                continue
+            # 防止尾注剥离器先吞掉正文长句或图注而令残表绕过质量门禁，随后在 autofit 回写为伪表
+            _proc_footnotes = proc.attrs.get('footnotes') if hasattr(proc, 'attrs') else None
+            if _proc_footnotes and isinstance(_proc_footnotes, (list, tuple)):
+                _fn_unprefixed_prose = sum(
+                    1 for _fn in _proc_footnotes
+                    if _fn and not re.match(r'^(?:Note|Notes|注|备注|说明|其中|单位|数据来源|资料来源|\*|†|‡)', str(_fn).strip(), re.IGNORECASE)
+                    and len(str(_fn).strip()) > 25
+                    and ('。' in str(_fn) or '. ' in str(_fn) or 'Fig' in str(_fn) or '图' in str(_fn) or len(str(_fn).split()) >= 6)
+                )
+                if (
+                    (len(_proc_footnotes) >= max(2, len(proc)) and _fn_unprefixed_prose >= 2)
+                    or (len(proc) <= 2 and _fn_unprefixed_prose >= 1)
+                ) and (
+                    is_table_low_quality(df)
+                    or is_metadata_table(df)
+                    or (len(proc) <= 2 and len(_proc_footnotes) > len(proc))
+                ):
+                    print(f"[Filter] 过滤剥离尾注前属低质量/正文碎片的伪表: {proc.attrs.get('table_title') or proc.attrs.get('label') or '未命名'}")
+                    drop_stats["low_quality"] += 1
+                    continue
             if is_metadata_table(proc):
                 print(f"[Filter] 过滤非数据表/元数据表: {proc.attrs.get('table_title') or proc.attrs.get('label') or '未命名'}")
                 drop_stats["metadata"] += 1
+                continue
+            if is_table_low_quality(proc):
+                print(f"[Filter] 过滤低质量/伪表: {proc.attrs.get('table_title') or proc.attrs.get('label') or '未命名'}")
+                drop_stats["low_quality"] += 1
                 continue
             cleaned_dfs.append(proc)
         else:
@@ -423,14 +570,15 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                                 suffix += 1
 
                     ws = wb_existing.create_sheet(title=sheet_name)
-                    ws.append([str(c) for c in df.columns])
-                    for row in df.itertuples(index=False):
+                    clean_s_df = _sanitize_excel_df(df)
+                    ws.append([str(c) for c in clean_s_df.columns])
+                    for row in clean_s_df.itertuples(index=False):
                         ws.append([None if pd.isnull(val) else val for val in row])
                     fn_list = df.attrs.get('footnotes', [])
                     if fn_list:
                         for fn in (fn_list if isinstance(fn_list, list) else [str(fn_list)]):
                             if fn and str(fn).strip():
-                                ws.append([format_academic_rich_text(str(fn).strip())])
+                                ws.append([format_academic_rich_text(_sanitize_excel_value(str(fn).strip()))])
 
                 wb_existing.save(temp_xlsx)
                 wb_existing.close()
@@ -508,7 +656,7 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
 
                 with pd.ExcelWriter(temp_xlsx) as writer:
                     for s_name, s_df in sheets_to_write:
-                        s_df.to_excel(writer, sheet_name=s_name, index=False)
+                        _sanitize_excel_df(s_df).to_excel(writer, sheet_name=s_name, index=False)
 
                 sheet_fn_map = {
                     s_name: (s_df.attrs.get('footnotes') or s_df.attrs.get('table_footnote'))
@@ -516,6 +664,8 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                     if (s_df.attrs.get('footnotes') or s_df.attrs.get('table_footnote'))
                 }
                 autofit_excel_columns(temp_xlsx, sheet_footnotes=sheet_fn_map)
+            if not _is_valid_xlsx_archive(temp_xlsx):
+                raise IOError(f"Generated multi-sheet workbook failed integrity check: {output_path}")
             try:
                 os.replace(temp_xlsx, output_path)
             except OSError:
@@ -539,6 +689,79 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
         supp_count = 0
         unlabelled_count = 0
         written_files = {}  # tbl_path -> DataFrame (with preserved .attrs)
+        written_canon_keys = {}  # (kind, num) -> tbl_path
+
+        has_chapter_labels = any(
+            bool(re.match(r'^(?:附表|附录表|表|Supplementary\s+Table|Table)\s*\d+[\-–—\.]\d+', str(d.attrs.get('label', '')).strip(), re.IGNORECASE))
+            for d in cleaned_dfs
+        )
+
+        def _extract_candidate_file_label(d_item):
+            t_str = d_item.attrs.get('table_title') or ""
+            l_str = d_item.attrs.get('label') or ""
+            ext_lbl = ""
+            has_spec = bool(
+                l_str and (
+                    re.search(r'(?:_T\d+|_S\d+|MOESM\d+_ESM)', l_str, re.IGNORECASE)
+                    or re.match(r'^(?:附表|附录表|表|Supplementary\s+Table|Supplemental\s+Table|Table)\s*[A-Za-z]?\d+[\.\-–—]\d+', l_str.strip(), re.IGNORECASE)
+                )
+            )
+            if t_str and not has_spec:
+                t_match = TABLE_LABEL_RE.search(t_str)
+                if t_match:
+                    ext_lbl = format_table_label(t_match.group(0))
+            if not ext_lbl and l_str:
+                is_gen_ph = bool(re.match(r'^(?:Table\s*\d+|表\s*\d+)$', l_str.strip(), re.IGNORECASE))
+                if is_gen_ph and has_chapter_labels:
+                    ext_lbl = ""
+                else:
+                    l_match = None if has_spec else TABLE_LABEL_RE.search(l_str)
+                    if l_match:
+                        ext_lbl = format_table_label(l_match.group(0))
+                    else:
+                        ext_lbl = format_table_label(l_str)
+            if ext_lbl and re.match(r'^Table\s+[a-z]{2,}$', ext_lbl, re.IGNORECASE):
+                ext_lbl = ""
+            is_s = is_supplementary(l_str or t_str)
+            if is_s and ext_lbl and not is_supplementary(ext_lbl):
+                m_pe = re.match(r'^Table\s+(\d+(?:[-.]\d+)?[a-z]?)$', ext_lbl, re.IGNORECASE)
+                m_pc = re.match(r'^表\s*(\d+(?:[-.]\d+)?[a-z]?)$', ext_lbl)
+                if m_pe:
+                    ext_lbl = f"Supplementary Table {m_pe.group(1)}"
+                elif m_pc:
+                    ext_lbl = f"附表{m_pc.group(1)}"
+            return ext_lbl
+
+        # 双语规范化预扫描：若同一 canonical key 同时存在中文(表5/附表1)与英文(Table 5)版本，
+        # 统一收敛为同一个规范文件名（优先中文标签）和完整中文标题，杜绝中英文同表双出。
+        canon_preferred_label = {}
+        canon_preferred_title = {}
+        for _d_scan in cleaned_dfs:
+            _ext_l = _extract_candidate_file_label(_d_scan)
+            if not _ext_l:
+                continue
+            _ck = canonicalize_table_label_key(_ext_l)
+            if _ck is None:
+                continue
+            _cur_pref = canon_preferred_label.get(_ck)
+            if _cur_pref is None or (str(_cur_pref).startswith('Table ') and not str(_ext_l).startswith('Table ')):
+                canon_preferred_label[_ck] = _ext_l
+            elif str(_cur_pref).lower().startswith('supplementary table') and str(_ext_l).startswith('附表'):
+                canon_preferred_label[_ck] = _ext_l
+            _t_scan = str(_d_scan.attrs.get('table_title') or '').strip()
+            if _t_scan:
+                _prev_t = canon_preferred_title.get(_ck, '')
+                _has_cn_t = bool(re.search(r'[\u4e00-\u9fff]', _t_scan))
+                _prev_cn_t = bool(re.search(r'[\u4e00-\u9fff]', _prev_t))
+                _has_explicit_lbl_t = bool(TABLE_LABEL_RE.match(_t_scan))
+                _prev_explicit_lbl_t = bool(TABLE_LABEL_RE.match(_prev_t))
+                if (
+                    not _prev_t
+                    or (_has_cn_t and _has_explicit_lbl_t and not (_prev_cn_t and _prev_explicit_lbl_t))
+                    or (len(_t_scan) > len(_prev_t) and _has_cn_t >= _prev_cn_t and _has_explicit_lbl_t >= _prev_explicit_lbl_t)
+                ):
+                    canon_preferred_title[_ck] = _t_scan
+
         for idx, df in enumerate(cleaned_dfs):
             # Try to resolve title/caption and label from attrs
             title = df.attrs.get('table_title') or ""
@@ -554,48 +777,20 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
             if not label and not title:
                 label = f"表{idx+1}" if is_cn else f"Table {idx+1}"
 
-            has_chapter_labels = any(
-                bool(re.match(r'^(?:附表|附录表|表|Supplementary\s+Table|Table)\s*\d+[\-–—\.]\d+', str(d.attrs.get('label', '')).strip(), re.IGNORECASE))
-                for d in cleaned_dfs
-            )
-
-            # 从 title 或 label 中精准提取文中真实表号
-            extracted_label = ""
-            # 1. 优先从 title 提取（title 通常包含完整表题如 "表4.1 全区岩石..." 或 "表4-1"）
-            if title:
-                title_match = TABLE_LABEL_RE.search(title)
-                if title_match:
-                    extracted_label = format_table_label(title_match.group(0))
-            
-            # 2. 从 label 提取
-            if not extracted_label and label:
-                # 检查是否为无章节信息的泛化单数字占位符（如 "Table 1", "表1"）且文档包含多级章节表
-                is_generic_placeholder = bool(re.match(r'^(?:Table\s*\d+|表\s*\d+)$', label.strip(), re.IGNORECASE))
-                if is_generic_placeholder and has_chapter_labels:
-                    extracted_label = ""
-                else:
-                    label_match = TABLE_LABEL_RE.search(label)
-                    if label_match:
-                        extracted_label = format_table_label(label_match.group(0))
-                    else:
-                        extracted_label = format_table_label(label)
-                        
-            # 3. 过滤 OCR 乱码/噪声表号（如 Table bo 等）
-            if extracted_label and re.match(r'^Table\s+[a-z]{2,}$', extracted_label, re.IGNORECASE):
-                extracted_label = ""
-                
-            # 若全文包含多级章节表号（如 表1-1 或 表1.1），过滤掉伪单数字表号（如 表1、表2、Table 1）
+            extracted_label = _extract_candidate_file_label(df)
             is_supp = is_supplementary(label or title)
-            # 防止附表 Excel 中名为 "Table 1" 的工作表覆盖正文 Table 1.xlsx
-            if is_supp and extracted_label and not is_supplementary(extracted_label):
-                m_plain_en = re.match(r'^Table\s+(\d+(?:[-.]\d+)?[a-z]?)$', extracted_label, re.IGNORECASE)
-                m_plain_cn = re.match(r'^表\s*(\d+(?:[-.]\d+)?[a-z]?)$', extracted_label)
-                if m_plain_en:
-                    extracted_label = f"Supplementary Table {m_plain_en.group(1)}"
-                elif m_plain_cn:
-                    extracted_label = f"附表{m_plain_cn.group(1)}"
+            ck_curr = canonicalize_table_label_key(extracted_label) if extracted_label else None
+            if ck_curr is not None and ck_curr in canon_preferred_label:
+                extracted_label = canon_preferred_label[ck_curr]
+            if ck_curr is not None and ck_curr in canon_preferred_title:
+                pref_t = canon_preferred_title[ck_curr]
+                if not title or (not TABLE_LABEL_RE.match(str(title).strip()) and TABLE_LABEL_RE.match(pref_t)):
+                    title = pref_t
+                    df.attrs['table_title'] = title
+
             if extracted_label:
                 file_label = extracted_label
+                df.attrs['label'] = file_label
             else:
                 # 若全文普遍使用多级章节表号（如 表1-1、表1.1），无表题的零散表格碎片导出为 unlabelled_N
                 if has_chapter_labels:
@@ -610,15 +805,29 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                     else:
                         main_count += 1
                         file_label = f"表{main_count}" if is_cn else f"Table {main_count}"
+                    while True:
+                        _ck_fb = canonicalize_table_label_key(file_label)
+                        if _ck_fb is None or (_ck_fb not in canon_preferred_label and _ck_fb not in written_canon_keys):
+                            break
+                        if is_supp:
+                            supp_count += 1
+                            file_label = f"附表{supp_count}" if is_cn else f"Table S{supp_count}"
+                        else:
+                            main_count += 1
+                            file_label = f"表{main_count}" if is_cn else f"Table {main_count}"
+                ck_curr = canonicalize_table_label_key(file_label)
                 
             file_label = file_label.replace('\xa0', ' ').strip()
             safe_label = make_safe_filename(file_label)
             
-            if skip_labels and safe_label in skip_labels:
+            if skip_labels and (safe_label in skip_labels or (ck_curr is not None and ck_curr in skip_canon_keys)):
                 print(f"Table {safe_label} was already successfully extracted online. Skipping PDF version to preserve quality.")
                 continue
             
-            tbl_path = os.path.join(output_path, f"{safe_label}.xlsx")
+            if ck_curr is not None and ck_curr in written_canon_keys:
+                tbl_path = written_canon_keys[ck_curr]
+            else:
+                tbl_path = os.path.join(output_path, f"{safe_label}.xlsx")
             
             # Check if this file already exists (e.g. from an earlier page or part of a continued table)
             if os.path.exists(tbl_path):
@@ -648,13 +857,17 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                     )
                     is_cont_part = is_cont_part and not df.attrs.get('preserve_fragment')
                     
+                    sq_ex = is_table_squeezed(existing_df)
+                    sq_df = is_table_squeezed(df)
                     curr_p = df.attrs.get('page_idx')
                     existing_p = existing_df.attrs.get('page_idx')
                     is_distant_table = False
                     if curr_p is not None and existing_p is not None and abs(curr_p - existing_p) >= 2:
                         is_distant_table = True
-                    elif curr_p is not None and curr_p >= 2 and (existing_p is None or existing_p < 2):
-                        # 现有表缺少页码属性(或位于首页/次页)但当前表在后方页面(>=第3页)，保留为独立表
+                    elif curr_p is not None and curr_p >= 2 and existing_p is not None and existing_p < 2:
+                        is_distant_table = True
+                    elif curr_p is not None and curr_p >= 2 and existing_p is None and not (sq_ex ^ sq_df):
+                        # 现有表缺少页码属性(非列挤压冲突)但当前表在后方页面(>=第3页)，保留为独立表
                         is_distant_table = True
 
                     if is_cont_part:
@@ -679,14 +892,56 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                         df_to_save = df
                         print(f"-> Detected distinct table on page {p_num} sharing label {safe_label}. Saving as {tbl_path}...")
                     elif df.attrs.get('preserve_fragment') or existing_df.attrs.get('preserve_fragment') or is_conflicting_or_distinct_version(existing_df, df):
-                        # 冲突独立版本另存为独立版本文件，杜绝覆盖导致数据丢失
-                        tbl_path = os.path.join(output_path, f"{safe_label}_v2.xlsx")
-                        suffix_i = 3
-                        while os.path.exists(tbl_path) or tbl_path in written_files:
-                            tbl_path = os.path.join(output_path, f"{safe_label}_v{suffix_i}.xlsx")
-                            suffix_i += 1
-                        df_to_save = df
-                        print(f"-> Detected conflicting unaligned version for {safe_label}. Saving as {tbl_path}...")
+                        # 若一方为高质量/高优先引擎结果而另一方为明显残缺占位列或低优先规则误切/列挤压，避免生成冗余 _v2 污染文件
+                        def _ph_ratio(d_frame):
+                            if d_frame is None or d_frame.shape[1] == 0:
+                                return 1.0
+                            ph = sum(
+                                1 for c in d_frame.columns
+                                if re.match(r'^(?:unnamed(?:\s*[:_]\s*\d+)?|col(?:umn)?[_\s]*\d+|\d+)$', str(c).strip(), re.I)
+                                or (len(str(c)) > 45 and ' > ' in str(c))
+                            )
+                            return ph / max(1, d_frame.shape[1])
+
+                        def _tier_rank(d_frame):
+                            src = f"{d_frame.attrs.get('extractor', '')} {d_frame.attrs.get('source', '')}".lower()
+                            if any(k in src for k in ('mineru', 'paddleocr_vl', 'ppstructure_vlm', 'elsevier', 'jats', 'springer', 'arxiv', 'ncbipmc', 'online')):
+                                return 2
+                            if any(k in src for k in ('text_alignment', 'find_tables', 'pdfplumber', 'camelot', 'img2table')):
+                                return 0
+                            return 1
+
+                        no_preserve = not df.attrs.get('preserve_fragment') and not existing_df.attrs.get('preserve_fragment')
+                        ex_cells = int(existing_df.dropna(how='all').notna().sum().sum())
+                        df_cells = int(df.dropna(how='all').notna().sum().sum())
+                        ph_ex, ph_df = _ph_ratio(existing_df), _ph_ratio(df)
+                        rk_ex, rk_df = _tier_rank(existing_df), _tier_rank(df)
+
+                        if no_preserve and (
+                            (ph_df >= 0.45 and ph_ex < 0.25)
+                            or (rk_ex > rk_df and rk_df == 0 and ex_cells >= df_cells * 0.70)
+                            or (sq_df and not sq_ex and existing_df.shape[1] >= max(2, df.shape[1]))
+                            or (existing_df.shape[1] >= 3 and df.shape[1] == 1 and ex_cells >= df_cells)
+                        ):
+                            print(f"-> Keeping clean higher-tier version for {safe_label}, skipping redundant noisy duplicate...")
+                            df_to_save = existing_df
+                        elif no_preserve and (
+                            (ph_ex >= 0.45 and ph_df < 0.25)
+                            or (rk_df > rk_ex and rk_ex == 0 and df_cells >= ex_cells * 0.70)
+                            or (sq_ex and not sq_df and df.shape[1] >= max(2, existing_df.shape[1]))
+                            or (df.shape[1] >= 3 and existing_df.shape[1] == 1 and df_cells >= ex_cells)
+                        ):
+                            print(f"-> Replacing noisy lower-tier version with clean {safe_label}...")
+                            df_to_save = df
+                        else:
+                            # 冲突独立版本另存为独立版本文件，杜绝覆盖导致数据丢失
+                            tbl_path = os.path.join(output_path, f"{safe_label}_v2.xlsx")
+                            suffix_i = 3
+                            while os.path.exists(tbl_path) or tbl_path in written_files:
+                                tbl_path = os.path.join(output_path, f"{safe_label}_v{suffix_i}.xlsx")
+                                suffix_i += 1
+                            df_to_save = df
+                            print(f"-> Detected conflicting unaligned version for {safe_label}. Saving as {tbl_path}...")
                     elif overlap_ratio >= 0.5:
                         existing_valid_cells = existing_df.dropna(how='all').notna().sum().sum()
                         new_valid_cells = df.dropna(how='all').notna().sum().sum()
@@ -708,15 +963,24 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
                             print("-> Keeping existing higher-quality table...")
                             df_to_save = existing_df
                             
-                    # 严格保留并合并 .attrs 元数据，避免覆写丢失
-                    saved_attrs = dict(getattr(existing_df, 'attrs', {}))
-                    saved_attrs.update({k: v for k, v in getattr(df, 'attrs', {}).items() if v is not None})
+                    # 严格保留胜出版本的 .attrs 元数据，仅用落选副本补齐缺失标题/标签
+                    loser_df = df if df_to_save is existing_df else existing_df
+                    saved_attrs = dict(getattr(loser_df, 'attrs', {}))
+                    saved_attrs.update({k: v for k, v in getattr(df_to_save, 'attrs', {}).items() if v is not None})
+                    if ck_curr is not None and ck_curr in canon_preferred_label:
+                        saved_attrs['label'] = canon_preferred_label[ck_curr]
+                    if ck_curr is not None and ck_curr in canon_preferred_title:
+                        _cur_saved_t = str(saved_attrs.get('table_title') or '').strip()
+                        if not _cur_saved_t or (not TABLE_LABEL_RE.match(_cur_saved_t) and TABLE_LABEL_RE.match(canon_preferred_title[ck_curr])):
+                            saved_attrs['table_title'] = canon_preferred_title[ck_curr]
                     if not hasattr(df_to_save, 'attrs') or df_to_save.attrs is None:
                         df_to_save.attrs = {}
                     df_to_save.attrs.update(saved_attrs)
                         
                     _write_table_atomic(df_to_save, tbl_path, title=df_to_save.attrs.get('table_title') or title or file_label, footnotes=df_to_save.attrs.get('footnotes') or df_to_save.attrs.get('table_footnote'))
                     written_files[tbl_path] = df_to_save
+                    if ck_curr is not None and not is_distant_table and '_v' not in os.path.basename(tbl_path):
+                        written_canon_keys[ck_curr] = tbl_path
                     print(f"Saved: {tbl_path}")
                 except Exception as e:
                     print(f"Error merging dataframes for {tbl_path}: {e}")
@@ -724,6 +988,8 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
             else:
                 _write_table_atomic(df, tbl_path, title=title or file_label, footnotes=df.attrs.get('footnotes') or df.attrs.get('table_footnote'))
                 written_files[tbl_path] = df
+                if ck_curr is not None:
+                    written_canon_keys[ck_curr] = tbl_path
                 print(f"Saved: {tbl_path}")
             
             # Collect caption info
@@ -749,6 +1015,8 @@ def save_tables_to_excel(dataframes, output_path, headers=None, single_file=True
         # Also inspect existing .xlsx files on disk to ensure all present tables are listed
         import glob
         for fpath in glob.glob(os.path.join(output_path, "*.xlsx")):
+            if not is_valid_xlsx_filename(fpath):
+                continue
             fname = os.path.splitext(os.path.basename(fpath))[0]
             if fname not in best_captions:
                 best_captions[fname] = fname

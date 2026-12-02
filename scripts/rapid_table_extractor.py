@@ -447,6 +447,16 @@ class RapidTableExtractor:
                         )
                         pix = page.get_pixmap(dpi=dpi, clip=rect)
                         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                        try:
+                            try:
+                                from .doc_orientation_detector import detect_crop_orientation
+                            except ImportError:
+                                from doc_orientation_detector import detect_crop_orientation
+                            _ori = detect_crop_orientation(img, page=page, rect=[rect.x0, rect.y0, rect.x1, rect.y1])
+                            if _ori.get("needs_rotation") and _ori.get("correction_angle") in (90, 180, 270):
+                                img = img.rotate(360 - _ori["correction_angle"], expand=True)
+                        except Exception:
+                            pass
                         df = self.extract_table_from_image(img)
                         if df is not None and not df.empty:
                             df.attrs["page_idx"] = page_idx
@@ -485,15 +495,25 @@ class RapidTableExtractor:
                                     crop_img = img.crop((c_box[0], c_box[1], c_box[2], c_box[3]))
                             if crop_img is None:
                                 continue
+                            raw_b = reg.get("table_bbox") or reg.get("crop_bbox") or [0, 0, pix.width, pix.height]
+                            pt_bbox = [
+                                float(raw_b[0]) * scale_x,
+                                float(raw_b[1]) * scale_y,
+                                float(raw_b[2]) * scale_x,
+                                float(raw_b[3]) * scale_y,
+                            ]
+                            try:
+                                try:
+                                    from .doc_orientation_detector import detect_crop_orientation
+                                except ImportError:
+                                    from doc_orientation_detector import detect_crop_orientation
+                                _ori_y = detect_crop_orientation(crop_img, page=page, rect=pt_bbox)
+                                if _ori_y.get("needs_rotation") and _ori_y.get("correction_angle") in (90, 180, 270):
+                                    crop_img = crop_img.rotate(360 - _ori_y["correction_angle"], expand=True)
+                            except Exception:
+                                pass
                             df = self.extract_table_from_image(crop_img)
                             if df is not None and not df.empty:
-                                raw_b = reg.get("table_bbox") or reg.get("crop_bbox") or [0, 0, pix.width, pix.height]
-                                pt_bbox = [
-                                    float(raw_b[0]) * scale_x,
-                                    float(raw_b[1]) * scale_y,
-                                    float(raw_b[2]) * scale_x,
-                                    float(raw_b[3]) * scale_y,
-                                ]
                                 df.attrs["page_idx"] = page_idx
                                 df.attrs["table_idx"] = t_idx
                                 df.attrs["bbox"] = pt_bbox
@@ -507,6 +527,19 @@ class RapidTableExtractor:
                                 })
                     else:
                         # 整页图像降级处理 (仅当矢量与版面检测均无法探测子框时)
+                        try:
+                            try:
+                                from .doc_orientation_detector import detect_crop_orientation
+                            except ImportError:
+                                from doc_orientation_detector import detect_crop_orientation
+                            _ori_fp = detect_crop_orientation(
+                                img, page=page, rect=[0.0, 0.0, page.rect.width, page.rect.height],
+                                margin_threshold=0.35, min_confidence=0.80,
+                            )
+                            if _ori_fp.get("needs_rotation") and _ori_fp.get("correction_angle") in (90, 180, 270):
+                                img = img.rotate(360 - _ori_fp["correction_angle"], expand=True)
+                        except Exception:
+                            pass
                         df = self.extract_table_from_image(img)
                         if df is not None and not df.empty:
                             df.attrs["page_idx"] = page_idx

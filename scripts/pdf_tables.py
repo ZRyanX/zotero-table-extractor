@@ -1156,37 +1156,57 @@ def crop_to_dataframe(pdf_path: str, crop_info: Dict[str, Any], dpi: int = 200) 
     force_visual_ocr = bool(crop_info.get("needs_ocr"))
 
     if not force_visual_ocr:
-        # --- 优先: PyMuPDF find_tables() 矢量线框结构化提取 ---
+        # 仅当裁剪区内确实存在水平/垂直矢量线条或矩形框时，才优先使用 find_tables()；
+        # 无矢量线框页面跳过默认 find_tables()，交给样式感知与挤压质量门禁接管（无框兜底留在 Step 2b strategy="text"）。
+        has_vector_rulings = False
         try:
+            _drawings = page.get_drawings()
+            if not isinstance(_drawings, (list, tuple)):
+                has_vector_rulings = True
+            else:
+                _pad_r = fitz.Rect(crop_rect.x0 - 2.0, crop_rect.y0 - 2.0, crop_rect.x1 + 2.0, crop_rect.y1 + 2.0)
+                for _drw in _drawings:
+                    _d_rect = _drw.get("rect") if isinstance(_drw, dict) else None
+                    if _d_rect is not None:
+                        _fr = fitz.Rect(_d_rect)
+                        if not (_fr & _pad_r).is_empty and (_fr.width >= 8.0 or _fr.height >= 8.0):
+                            has_vector_rulings = True
+                            break
+        except Exception:
+            has_vector_rulings = True
+
+        if has_vector_rulings:
+            # --- 优先: PyMuPDF find_tables() 矢量线框结构化提取 ---
             try:
-                finder = page.find_tables(clip=crop_rect)
-            except TypeError:
-                finder = page.find_tables()
-            best_table = None
-            best_overlap = 0.0
-            crop_area = crop_rect.width * crop_rect.height
-            for t in (finder.tables if finder else []):
-                t_rect = fitz.Rect(t.bbox)
-                inter = crop_rect & t_rect
-                if inter.is_empty or inter.width <= 0 or inter.height <= 0:
-                    continue
-                overlap = (inter.width * inter.height) / crop_area if crop_area > 0 else 0
-                if overlap > best_overlap:
-                    best_overlap = overlap
-                    best_table = t
-            if best_table is not None and best_overlap > 0.3:
-                rows = best_table.extract()
-                clean_rows = []
-                for row in rows:
-                    clean_row = [("" if cell is None else str(cell).strip()) for cell in row]
-                    if any(c for c in clean_row):
-                        clean_rows.append(clean_row)
-                if len(clean_rows) >= 2:
-                    df = pd.DataFrame(clean_rows[1:], columns=clean_rows[0])
-                    df.attrs['label'] = crop_info.get('label', '')
-                    df.attrs['table_title'] = crop_info.get('caption', '')
-        except Exception as e:
-            print(f"[PDF-Tables] find_tables() 不可用，回退样式感知/word-level: {e}")
+                try:
+                    finder = page.find_tables(clip=crop_rect)
+                except TypeError:
+                    finder = page.find_tables()
+                best_table = None
+                best_overlap = 0.0
+                crop_area = crop_rect.width * crop_rect.height
+                for t in (finder.tables if finder else []):
+                    t_rect = fitz.Rect(t.bbox)
+                    inter = crop_rect & t_rect
+                    if inter.is_empty or inter.width <= 0 or inter.height <= 0:
+                        continue
+                    overlap = (inter.width * inter.height) / crop_area if crop_area > 0 else 0
+                    if overlap > best_overlap:
+                        best_overlap = overlap
+                        best_table = t
+                if best_table is not None and best_overlap > 0.3:
+                    rows = best_table.extract()
+                    clean_rows = []
+                    for row in rows:
+                        clean_row = [("" if cell is None else str(cell).strip()) for cell in row]
+                        if any(c for c in clean_row):
+                            clean_rows.append(clean_row)
+                    if len(clean_rows) >= 2:
+                        df = pd.DataFrame(clean_rows[1:], columns=clean_rows[0])
+                        df.attrs['label'] = crop_info.get('label', '')
+                        df.attrs['table_title'] = crop_info.get('caption', '')
+            except Exception as e:
+                print(f"[PDF-Tables] find_tables() 不可用，回退样式感知/word-level: {e}")
 
         # --- 增强回退 1: 基于 pdf_inspector 的样式感知多行表头与注脚分离重建 ---
         if df is None or df.empty:

@@ -1038,7 +1038,7 @@ def _detect_elsevier_soft_degradation(resp) -> Dict[str, Any]:
     return info
 
 
-def extract_tables_via_elsevier_api(doi, table_idx="all", cancel_event=None):
+def extract_tables_via_elsevier_api(doi, table_idx="all", cancel_event=None, partial_tables_out=None):
     """
     Extracts tables from Elsevier articles using the Elsevier Full-Text Retrieval API.
     Always uses the DOI endpoint (/content/article/doi/{DOI}) which has proper auth.
@@ -1109,18 +1109,31 @@ def extract_tables_via_elsevier_api(doi, table_idx="all", cancel_event=None):
             )
 
         tables = _parse_elsevier_xocs_tables(resp.text, table_idx)
-        tables.extend(
-            extract_elsevier_supplementary_tables(
-                doi, els_key, insttoken=insttoken, proxies=proxies, cancel_event=cancel_event
-            )
-        )
+        if tables and isinstance(partial_tables_out, list):
+            partial_tables_out.extend(tables)
+        try:
+            _supp_budget = 12.0 if tables else 25.0
+            try:
+                supp_tables = extract_elsevier_supplementary_tables(
+                    doi, els_key, insttoken=insttoken, proxies=proxies, cancel_event=cancel_event, budget_s=_supp_budget
+                )
+            except TypeError:
+                supp_tables = extract_elsevier_supplementary_tables(
+                    doi, els_key, insttoken=insttoken, proxies=proxies, cancel_event=cancel_event
+                )
+            if supp_tables:
+                tables.extend(supp_tables)
+                if isinstance(partial_tables_out, list):
+                    partial_tables_out.extend(supp_tables)
+        except Exception as e_supp:
+            print(f"[Elsevier API] Supplementary extraction skipped/failed ({e_supp}); preserving {len(tables)} main XML tables.")
         return tables
     except Exception as e:
         print(f"[Elsevier API] \u63d0\u53d6\u5931\u8d25: {e}")
         return []
 
 
-def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=None, cancel_event=None):
+def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=None, cancel_event=None, budget_s=25.0):
     """
     Finds and extracts tables from all non-image supplementary attachments
     associated with an Elsevier article using the Elsevier Object API.
@@ -1181,9 +1194,33 @@ def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=No
             return supplementary_dfs
 
         print(f"[Elsevier API] Found {len(attachments)} total attachments. Filtering for non-image files...")
-        
-        for att in attachments:
+        # Prioritize structured spreadsheets/XML before heavy PDF/Word attachments so fast tabular data finishes first
+        def _att_priority(att_item):
+            fn_p = str(att_item.get("filename") or "").lower().strip()
+            mt_p = str(att_item.get("mimetype") or "").lower().strip()
+            if fn_p.endswith((".xlsx", ".xls", ".csv", ".tsv")) or mt_p in (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "application/vnd.ms-excel",
+                "text/csv",
+            ):
+                return 0
+            if fn_p.endswith(".xml") or "xml" in mt_p:
+                return 1
+            if fn_p.endswith((".docx", ".doc")) or "wordprocessingml" in mt_p or "msword" in mt_p:
+                return 2
+            return 3
+
+        ordered_attachments = sorted(attachments, key=_att_priority)
+        import time as _els_supp_t
+        _eff_budget_s = max(4.0, float(budget_s or 25.0))
+        supp_deadline = _els_supp_t.monotonic() + _eff_budget_s
+
+        for att in ordered_attachments:
             if cancel_event is not None and cancel_event.is_set():
+                break
+            _supp_rem = supp_deadline - _els_supp_t.monotonic()
+            if _supp_rem <= 0:
+                print("[Elsevier API] Supplementary download budget elapsed; returning collected supplementary tables.")
                 break
             mimetype = (att.get("mimetype") or "").lower()
             filename = (att.get("filename") or "").lower()
@@ -1208,10 +1245,11 @@ def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=No
             dl_headers = {"X-ELS-APIKey": api_key}
             if insttoken:
                 dl_headers["X-ELS-InstToken"] = insttoken
+            _dl_timeout = max(2.0, min(12.0, supp_deadline - _els_supp_t.monotonic()))
             dl_resp = _elsevier_api_get(
                 dl_url,
                 headers=dl_headers,
-                timeout=30,
+                timeout=_dl_timeout,
                 proxies=proxies,
                 cancel_event=cancel_event,
             )
@@ -1259,7 +1297,7 @@ def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=No
                                 df = _rows_to_dataframe(rows_data)
                                 tbl_label = f"Supplementary Table {filename_no_ext}" if len(tables) == 1 else f"Supplementary Table {filename_no_ext}_T{t_idx+1}"
                                 df.attrs['label'] = tbl_label
-                                df.attrs['table_title'] = f"Supplementary Table {t_idx+1} from file '{filename}'"
+                                df.attrs['table_title'] = f"Supplementary Table ({tbl_label}) from file '{filename}'"
                                 supplementary_dfs.append(df)
                 except Exception as ex:
                     print(f"  -> Error parsing Word {filename}: {ex}")
@@ -1481,7 +1519,7 @@ def _parse_supplementary_bytes(content_bytes, filename, content_type="", _depth=
                             else _ensure_supp_label_prefix(f"{filename_no_ext}_T{t_idx + 1}")
                         )
                         df.attrs["label"] = tbl_label
-                        df.attrs["table_title"] = f"Supplementary Table {t_idx + 1} from file '{fname}'"
+                        df.attrs["table_title"] = f"Supplementary Table ({tbl_label}) from file '{fname}'"
                         df.attrs["extractor"] = "builtin_supplementary"
                         dfs.append(df)
             return dfs
