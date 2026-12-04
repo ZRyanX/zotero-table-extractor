@@ -1831,6 +1831,16 @@ def main():
                         help="CNKI extraction strategy: 'auto' (try both), 'scrapling', 'playwright'")
     parser.add_argument("--headed", action="store_true", help="Launch Playwright in headed mode")
     parser.add_argument("--user-data-dir", help="Path to browser user profile data directory")
+    parser.add_argument(
+        "--install-bsk",
+        action="store_true",
+        help="Ensure the BrowserSkill (bsk) CLI dependency is installed for Windows/macOS/Linux before extracting",
+    )
+    parser.add_argument(
+        "--no-bsk",
+        action="store_true",
+        help="Disable BrowserSkill (bsk) fallback during online extraction",
+    )
     parser.add_argument("--workers", type=int, default=4, help="Number of worker threads for batch mode")
     parser.add_argument("--sequential", action="store_true", help="Disable single-item race mode")
     parser.add_argument("--doi", help="Pre-resolved DOI")
@@ -1838,6 +1848,25 @@ def main():
     parser.add_argument("--title", help="Pre-resolved paper Title")
     
     args = parser.parse_args()
+
+    if getattr(args, 'no_bsk', False) and getattr(args, 'install_bsk', False):
+        parser.error("--no-bsk cannot be combined with --install-bsk")
+
+    if getattr(args, 'no_bsk', False):
+        os.environ["ZTE_DISABLE_BROWSERSKILL"] = "1"
+    elif getattr(args, 'install_bsk', False) or (
+        not getattr(args, 'pdf_only', False)
+        and (os.environ.get("ZTE_AUTO_INSTALL_BSK") or "").strip().lower() in ("1", "true", "yes")
+    ):
+        try:
+            try:
+                from .browserskill_setup import install_browserskill
+            except ImportError:
+                from browserskill_setup import install_browserskill
+            bsk_info = install_browserskill(run_doctor=False)
+            print(f"[BrowserSkill Setup] {bsk_info.get('message', 'ready')}")
+        except Exception as exc:
+            print(f"[BrowserSkill Setup Warning] {exc}")
     
     if isinstance(getattr(args, 'headers', None), str):
         args.headers = [h.strip() for h in args.headers.split(',') if h.strip()]

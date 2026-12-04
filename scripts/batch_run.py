@@ -128,7 +128,7 @@ def get_similarity_score(folder, title, filename):
         sim_fi = SequenceMatcher(None, folder_clean, file_clean).ratio()
         return max(score_t, score_fi, sim_t, sim_fi)
 
-def run_task(idx, total, folder, pdf_path, plan=None, online=False, sequential=False, timeout=300, db_path=None, skip_supplementary=False):
+def run_task(idx, total, folder, pdf_path, plan=None, online=False, sequential=False, timeout=300, db_path=None, skip_supplementary=False, no_bsk=False):
     """Runs a single extraction subprocess. Returns (folder, success, elapsed, detail)."""
     script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "extract_zotero_table.py")
 
@@ -153,6 +153,8 @@ def run_task(idx, total, folder, pdf_path, plan=None, online=False, sequential=F
         cmd.append("--sequential")
     if not online:
         cmd.append("--pdf-only")
+    if no_bsk:
+        cmd.append("--no-bsk")
 
     log(f"[{idx}/{total}] Processing paper: {folder}")
     log(f"  PDF Path: {pdf_path}")
@@ -161,6 +163,8 @@ def run_task(idx, total, folder, pdf_path, plan=None, online=False, sequential=F
         start_time = time.time()
         _child_env = os.environ.copy()
         _child_env.setdefault("AGENT_BRIDGE_DISABLED", "1")
+        if no_bsk:
+            _child_env["ZTE_DISABLE_BROWSERSKILL"] = "1"
         res = subprocess.run(cmd, stdin=subprocess.DEVNULL, env=_child_env, capture_output=True, text=True, timeout=timeout)
         elapsed = time.time() - start_time
 
@@ -392,11 +396,30 @@ def main():
                         help="paper_tables 根目录（默认：config PAPER_TABLES_DIR > macOS 历史路径 > ~/paper_tables）")
     parser.add_argument("--db-path", default=None,
                         help="zotero.sqlite 路径（默认：config ZOTERO_DB_PATH > ~/Zotero/zotero.sqlite）")
+    parser.add_argument("--install-bsk", action="store_true",
+                        help="运行前为当前电脑检查/安装 BrowserSkill (bsk) 依赖（兼容 Windows/macOS/Linux）")
+    parser.add_argument("--no-bsk", action="store_true",
+                        help="禁用 BrowserSkill (bsk) 在线浏览器兜底")
     args = parser.parse_args()
+    if args.no_bsk and args.install_bsk:
+        parser.error("--no-bsk cannot be combined with --install-bsk")
     if args.pdf_only:
         args.online = False
 
     _resolve_paths(args.paper_tables, args.db_path)
+
+    if args.no_bsk:
+        os.environ["ZTE_DISABLE_BROWSERSKILL"] = "1"
+    elif args.install_bsk:
+        try:
+            try:
+                from .browserskill_setup import install_browserskill
+            except ImportError:
+                from browserskill_setup import install_browserskill
+            bsk_info = install_browserskill(run_doctor=False)
+            log(f"[BrowserSkill Setup] {bsk_info.get('message', 'ready')}")
+        except Exception as exc:
+            log(f"[BrowserSkill Setup Warning] {exc}")
 
     log(f"=== STARTING BATCH EXTRACTION PROCESS === (workers={args.workers}, online={args.online}, sequential={args.sequential})")
     log(f"[Paths] paper_tables={paper_tables} | zotero_db={zotero_db}")
@@ -511,7 +534,8 @@ def main():
             ex.submit(run_task, idx + 1, total, folder, pdf_path,
                       plan=plans.get(pdf_path), online=args.online, sequential=args.sequential,
                       timeout=args.timeout, db_path=args.db_path,
-                      skip_supplementary=args.skip_supplementary): folder
+                      skip_supplementary=args.skip_supplementary,
+                      no_bsk=args.no_bsk): folder
             for idx, (folder, pdf_path) in enumerate(tasks)
         }
         for fut in concurrent.futures.as_completed(fut_map):

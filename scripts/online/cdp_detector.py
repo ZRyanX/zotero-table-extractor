@@ -740,28 +740,92 @@ def wait_through_transient_challenge(page: Any, max_wait_s: float = 8.0) -> bool
         return False
 
 
+def _get_bsk_helpers():
+    try:
+        from ..browserskill_setup import (
+            find_bsk_executable as _find_bsk,
+            _parse_json_safely as _parse_json,
+            parse_bsk_status_payload as _parse_status,
+        )
+        return _find_bsk, _parse_json, _parse_status
+    except ImportError:
+        try:
+            from browserskill_setup import (
+                find_bsk_executable as _find_bsk,
+                _parse_json_safely as _parse_json,
+                parse_bsk_status_payload as _parse_status,
+            )
+            return _find_bsk, _parse_json, _parse_status
+        except ImportError:
+            return None, None, None
+
+
 def find_bsk_executable() -> Optional[str]:
     """探测腾讯 BrowserSkill CLI (`bsk`) 可执行文件路径（未安装时 <1ms 返回 None）。"""
+    helper_find, _, _ = _get_bsk_helpers()
+    if helper_find is not None:
+        return helper_find()
+
+    names = ("bsk.exe", "bsk") if sys.platform.startswith("win") else ("bsk", "bsk.exe")
     for env_key in ("BSK_BIN", "BSK_PATH"):
         val = (os.environ.get(env_key) or "").strip()
-        if val and os.path.isfile(val):
-            return val
-    found = shutil.which("bsk")
-    if found:
-        return found
+        if val and os.path.isfile(val) and os.access(val, os.X_OK):
+            return os.path.abspath(val)
+    for cmd_name in names:
+        found = shutil.which(cmd_name)
+        if found and os.path.isfile(found) and os.access(found, os.X_OK):
+            return os.path.abspath(found)
     home = os.path.expanduser("~")
-    for d in [
+    candidate_dirs = [
         os.environ.get("BSK_INSTALL_DIR", ""),
         os.path.join(os.environ.get("BSK_HOME", ""), "bin") if os.environ.get("BSK_HOME") else "",
-        os.path.join(home, ".browserskill", "bin"),
         os.path.join(home, ".local", "bin"),
-    ]:
+        os.path.join(home, ".bsk", "bin"),
+        os.path.join(home, ".browserskill", "bin"),
+        os.path.join(home, ".cargo", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    if sys.platform.startswith("win"):
+        user_prof = os.environ.get("USERPROFILE", home)
+        local_app = os.environ.get("LOCALAPPDATA", os.path.join(user_prof, "AppData", "Local"))
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        candidate_dirs.extend([
+            os.path.join(user_prof, ".local", "bin"),
+            os.path.join(local_app, "BrowserSkill"),
+            os.path.join(local_app, "bsk"),
+            os.path.join(prog_files, "BrowserSkill"),
+        ])
+    for d in candidate_dirs:
         if not d:
             continue
-        for name in ("bsk.exe", "bsk"):
+        for name in names:
             cand = os.path.join(d, name)
-            if os.path.isfile(cand):
-                return cand
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return os.path.abspath(cand)
+    return None
+
+
+def _extract_bsk_session_id(parsed: Any, raw_stdout: str = "") -> Optional[str]:
+    if isinstance(parsed, dict):
+        if parsed.get("ok") is False:
+            return None
+        for container in (parsed, parsed.get("reply"), parsed.get("data")):
+            if isinstance(container, dict):
+                sid = (
+                    container.get("session_id")
+                    or container.get("sessionId")
+                    or container.get("id")
+                )
+                if sid:
+                    return str(sid)
+    for pat in (
+        r'(?:session[_-]?id|session\s+id|session\s+started|session)\s*[:=]\s*["\']?([A-Za-z0-9_-]+)',
+        r'(?:session\s+started|started\s+session)\s+["\']?([A-Za-z0-9_-]+)',
+    ):
+        m = re.search(pat, raw_stdout or "", re.IGNORECASE)
+        if m:
+            return m.group(1)
     return None
 
 
@@ -772,22 +836,42 @@ def try_fetch_html_via_browserskill(
 ) -> Tuple[str, Optional[int], str]:
     """
     可选集成 Tencent BrowserSkill (`bsk`) 复用用户日常 Chrome/Edge 已连接会话抓取页面。
-    未安装或 daemon 未就绪时静默返回 ("", None, url)。
+    未安装、被 `--no-bsk` 禁用或 daemon/扩展未就绪时静默返回 ("", None, url)。
     """
+    if (os.environ.get("ZTE_DISABLE_BROWSERSKILL") or "").strip().lower() in ("1", "true", "yes"):
+        return "", None, url
+
     exe = find_bsk_executable()
     if not exe or not url:
         return "", None, url
+
+    _, helper_parse_json, helper_parse_status = _get_bsk_helpers()
+    parse_json = helper_parse_json or (lambda raw: json.loads(raw) if raw else None)
+
+    probe_env = os.environ.copy()
+    probe_env["BSK_AUTO_START"] = "0"
     try:
         st_proc = subprocess.run(
             [exe, "status", "--json"],
+            env=probe_env,
             capture_output=True,
             text=True,
-            timeout=2.0,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
         )
         if st_proc.returncode != 0:
             return "", None, url
-        st_data = json.loads(st_proc.stdout or "{}")
-        if not (st_data.get("ready") or (st_data.get("daemon_running") and st_data.get("browsers"))):
+        st_data = parse_json(st_proc.stdout or "{}")
+        if helper_parse_status is not None:
+            daemon_ok, browser_ok, _ = helper_parse_status(st_data, returncode=st_proc.returncode)
+            if not (daemon_ok and browser_ok):
+                return "", None, url
+        elif not isinstance(st_data, dict) or not (
+            st_data.get("ready")
+            or (st_data.get("daemon_running") and st_data.get("browsers"))
+            or (st_data.get("daemon_version") and st_data.get("browsers"))
+        ):
             return "", None, url
     except Exception:
         return "", None, url
@@ -795,13 +879,17 @@ def try_fetch_html_via_browserskill(
     sess_id = None
     try:
         start_proc = subprocess.run(
-            [exe, "start", "--no-focus", "--json"],
+            [exe, "session", "start", "--no-focus", "--json"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=min(10.0, timeout),
         )
-        start_data = json.loads(start_proc.stdout or "{}")
-        sess_id = start_data.get("session_id") or start_data.get("id")
+        if start_proc.returncode != 0:
+            return "", None, url
+        start_data = parse_json(start_proc.stdout or "{}")
+        sess_id = _extract_bsk_session_id(start_data, start_proc.stdout or "")
         if not sess_id:
             return "", None, url
 
@@ -809,21 +897,114 @@ def try_fetch_html_via_browserskill(
             [exe, "navigate", url, "--session", str(sess_id)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=True,
         )
         if wait_selector:
             deadline = time.monotonic() + min(10.0, timeout * 0.4)
+            fields_spec = json.dumps([{"key": "exists", "read": "exists"}])
             while time.monotonic() < deadline:
-                ev = subprocess.run(
-                    [exe, "evaluate", f"!!document.querySelector({json.dumps(wait_selector)})", "--session", str(sess_id), "--json"],
+                rd = subprocess.run(
+                    [
+                        exe,
+                        "read",
+                        "--session",
+                        str(sess_id),
+                        "--selector",
+                        wait_selector,
+                        "--fields-json",
+                        fields_spec,
+                        "--json",
+                    ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=3.0,
                 )
-                if "true" in (ev.stdout or "").lower():
-                    break
+                if rd.returncode == 0:
+                    rd_data = parse_json(rd.stdout or "")
+                    if isinstance(rd_data, dict) and (
+                        rd_data.get("exists") is True
+                        or any(isinstance(r, dict) and r.get("exists") for r in (rd_data.get("rows") or rd_data.get("items") or []))
+                    ):
+                        break
+                    if '"exists": true' in (rd.stdout or "").lower() or '"exists":true' in (rd.stdout or "").lower():
+                        break
+                else:
+                    ev = subprocess.run(
+                        [
+                            exe,
+                            "evaluate",
+                            f"!!document.querySelector({json.dumps(wait_selector)})",
+                            "--session",
+                            str(sess_id),
+                            "--unverified",
+                            "--json",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=3.0,
+                    )
+                    if "true" in (ev.stdout or "").lower():
+                        break
                 time.sleep(0.5)
+
+        # Prefer native `bsk get-html --out ... --json` to avoid stdout truncation on large articles
+        try:
+            with tempfile.TemporaryDirectory(prefix="bsk-html-") as tmp_dir:
+                html_out_path = os.path.join(tmp_dir, "page.html")
+                gh_proc = subprocess.run(
+                    [
+                        exe,
+                        "get-html",
+                        "--session",
+                        str(sess_id),
+                        "--out",
+                        html_out_path,
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10.0,
+                )
+                if gh_proc.returncode == 0 and os.path.isfile(html_out_path):
+                    with open(html_out_path, "r", encoding="utf-8", errors="replace") as hf:
+                        html_text = hf.read()
+                    if html_text.strip():
+                        final_url = url
+                        gh_meta = parse_json(gh_proc.stdout or "")
+                        if isinstance(gh_meta, dict) and gh_meta.get("url"):
+                            final_url = str(gh_meta["url"])
+                        else:
+                            ev_url = subprocess.run(
+                                [
+                                    exe,
+                                    "evaluate",
+                                    "window.location.href",
+                                    "--session",
+                                    str(sess_id),
+                                    "--unverified",
+                                    "--json",
+                                ],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                                timeout=4.0,
+                            )
+                            url_data = parse_json(ev_url.stdout or "")
+                            if isinstance(url_data, dict) and url_data.get("ok") is not False and url_data.get("result"):
+                                final_url = str(url_data["result"])
+                        return html_text, None, final_url
+        except Exception:
+            pass
 
         ev_dom = subprocess.run(
             [
@@ -832,16 +1013,21 @@ def try_fetch_html_via_browserskill(
                 "JSON.stringify({html: document.documentElement ? document.documentElement.outerHTML : '', url: window.location.href})",
                 "--session",
                 str(sess_id),
+                "--unverified",
                 "--json",
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10.0,
         )
-        raw_out = json.loads(ev_dom.stdout or "{}")
+        raw_out = parse_json(ev_dom.stdout or "{}")
+        if isinstance(raw_out, dict) and raw_out.get("ok") is False:
+            return "", None, url
         payload = raw_out.get("result", raw_out) if isinstance(raw_out, dict) else {}
         if isinstance(payload, str):
-            payload = json.loads(payload)
+            payload = parse_json(payload)
         if isinstance(payload, dict) and payload.get("html"):
             return str(payload["html"]), None, str(payload.get("url") or url)
     except Exception:
@@ -849,7 +1035,11 @@ def try_fetch_html_via_browserskill(
     finally:
         if sess_id:
             try:
-                subprocess.run([exe, "stop", "--session", str(sess_id)], capture_output=True, timeout=3.0)
+                subprocess.run(
+                    [exe, "session", "stop", str(sess_id)],
+                    capture_output=True,
+                    timeout=3.0,
+                )
             except Exception:
                 pass
     return "", None, url

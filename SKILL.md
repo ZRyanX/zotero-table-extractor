@@ -1,6 +1,6 @@
 ---
 name: zotero-table-extractor
-description: 从 Zotero 选中条目（依赖 ai4paper-zotero MCP 获取物理路径）或指定本地 PDF / 远程 PDF / 期刊网页 / CNKI 中单篇或批量提取结构化科学表格。采用「在线 HTML/XML 分层竞速（arXiv/PMC JATS/Elsevier XOCS/CNKI/CDP 动态端口与 Port Guard/OA 门控 Firecrawl/同伴凭据协同）+ 本地 PDF 主抽取（TurboOCR 无损旋转自愈 + Tagged PDF 结构树 + MinerU CLI/API + 本地数值门禁）+ 9 引擎投票与 IBM TEDS 仲裁 + DocLayout-YOLO/PP-DocLayoutV3 + RapidTable/PaddleOCR-VL-1.6/TeleOCR/Docling 离线兜底 + SMART 语义表头展平 + 跨页续表 4-Way/DP 合并 + LLM 语义等价门禁 + CellRichText 上下标导出 + 可选 PyZotero/Better-Notes 联动」，导出出版级 Excel (.xlsx)。
+description: 从 Zotero 选中条目（依赖 ai4paper-zotero MCP 获取物理路径）或指定本地 PDF / 远程 PDF / 期刊网页 / CNKI 中单篇或批量提取结构化科学表格。运行前第一步先为当前电脑（兼容 Windows 与 macOS）安装并校验 BrowserSkill (`bsk`) 依赖，再执行「在线 HTML/XML 分层竞速（arXiv/PMC JATS/Elsevier XOCS/CNKI/CDP 动态端口与 Port Guard/BrowserSkill 兜底/OA 门控 Firecrawl/同伴凭据协同）+ 本地 PDF 主抽取（TurboOCR 无损旋转自愈 + Tagged PDF 结构树 + MinerU CLI/API + 本地数值门禁）+ 9 引擎投票与 IBM TEDS 仲裁 + DocLayout-YOLO/PP-DocLayoutV3 + RapidTable/PaddleOCR-VL-1.6/TeleOCR/Docling 离线兜底 + SMART 语义表头展平 + 跨页续表 4-Way/DP 合并 + LLM 语义等价门禁 + CellRichText 上下标导出 + 可选 PyZotero/Better-Notes 联动」，导出出版级 Excel (.xlsx)。
 ---
 
 # Zotero Table Extractor
@@ -9,6 +9,22 @@ description: 从 Zotero 选中条目（依赖 ai4paper-zotero MCP 获取物理�
 
 > **💡 Agent 架构说明**：  
 > 当用户要求“提取 Zotero 选中的这篇论文”时，由 Agent 编排层通过 `ai4paper-zotero` MCP 工具（`zotero_get_selected_items`）获取选中条目的物理 PDF 路径（及可选 DOI/URL/标题），再传递给本技能 CLI（`--pdf <path>`）执行底层提取。
+
+## 第一步：安装 BrowserSkill 与运行依赖（运行技能前必做）
+
+在运行任何提取任务前，**必须先执行第一步**为当前电脑安装或校验 **BrowserSkill (`bsk`)** 依赖（自动兼容 **Windows** 与 **macOS** / Linux，仅使用 Python 标准库，已安装则自动幂等跳过）：
+
+```bash
+# 推荐：快速执行第一步（仅安装/校验 BrowserSkill 依赖）
+python setup_env.py --browserskill-only
+# 或直接调用独立安装与诊断脚本：
+python scripts/browserskill_setup.py install
+```
+
+- **Windows（x64 / ARM64）**：自动检测本机架构（含 WOW64），优先通过 PowerShell 执行官方 `install.ps1` 将 `bsk.exe` 安装至 `%USERPROFILE%\.local\bin` 并配置用户 `PATH`；若 PowerShell 下载受阻，自动回退至 Python 下载 GitHub Releases `.zip` 并校验 SHA-256。
+- **macOS（Apple Silicon / Intel）与 Linux**：优先通过 `sh` 执行官方 `install.sh` 将 `bsk` 安装至 `~/.local/bin`；若下载受阻，自动回退至 Python 下载 `.tar.gz` 并校验 SHA-256。
+- **扩展连接与状态诊断**：安装器会自动运行 `bsk --version`、`bsk doctor` 与状态探测（也可随时执行 `python scripts/browserskill_setup.py status --json` 或 `python setup_env.py --check`）。若尚未连接浏览器扩展（`browser_connected: false`），请提示用户在 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 安装并启用 BrowserSkill 扩展；若仅运行本地 `--pdf-only` 或显式传入 `--no-bsk`，其余提取链路仍可正常运行。
+- **全量环境初始化（首次部署）**：运行 `python setup_env.py` 会自动把 BrowserSkill 安装作为第一步，随后依次安装 Python 核心依赖、PDF 引擎、在线爬虫、Playwright/Patchright Chromium 与 ONNX 模型（可通过 `--skip-browserskill` 跳过第一步）。
 
 ## 提取管线
 
@@ -191,6 +207,7 @@ zotero-table-extractor/
     ├── system_detector.py            # 跨平台系统环境探测与路径自适应（macOS/Linux/Windows）
     ├── env_detector.py               # 环境探测兼容包装层（system_detector 的向后兼容别名）
     ├── common.py                     # 配置加载（含环境变量与同伴凭据协同）、文件锁、WAL 快照工具
+    ├── browserskill_setup.py         # 🧩 跨平台 BrowserSkill (bsk) 安装、SHA-256 校验与就绪探测 (Win/macOS/Linux)
     ├── playwright_utils.py           # Playwright Chromium 可执行文件自适应探测工具
     ├── batch_planner.py              # 批量元数据、年份与出版社分组预分析规划器
     ├── batch_run.py                  # Zotero 全库批量并发提取总控（WAL 快照 + 子进程隔离）
@@ -265,6 +282,8 @@ python scripts/extract_zotero_table.py --pdf /path/to/pdfs_dir --output /path/to
 | `--cnki-strategy` | 字符串 | `"auto"` | 知网提取策略：`auto`、`scrapling`、`playwright` |
 | `--headed` | 标志 | `False` | 以有头可见窗口启动 Playwright 浏览器 |
 | `--user-data-dir` | 字符串 | `None` | 自定义浏览器用户会话 Profile 目录 |
+| `--install-bsk` | 标志 | `False` | 运行前检查并为当前电脑安装 BrowserSkill (`bsk`) 依赖（兼容 Windows/macOS） |
+| `--no-bsk` | 标志 | `False` | 禁用 BrowserSkill (`bsk`) 在线浏览器兜底（不可与 `--install-bsk` 合用） |
 | `--workers` | 整数 | `4` | 目录/`.txt` 清单批量提取时的并发工作线程数 |
 | `--sequential` | 标志 | `False` | 禁用单篇在线分层竞速模式，回退串行 DAG 流程 |
 
@@ -294,6 +313,8 @@ python scripts/batch_run.py --pdf-only --workers 4
 | `--limit` | 整数 | `0` | 仅处理前 N 篇（0 表示全量执行） |
 | `--paper-tables` | 字符串 | `None` | 覆盖结果输出根目录（优先于 `config.json` 与平台默认路径） |
 | `--db-path` | 字符串 | `None` | 覆盖 `zotero.sqlite` 数据库路径 |
+| `--install-bsk` | 标志 | `False` | 批处理启动前检查并安装 BrowserSkill (`bsk`) 依赖（兼容 Windows/macOS） |
+| `--no-bsk` | 标志 | `False` | 禁用所有子进程的 BrowserSkill (`bsk`) 在线浏览器兜底 |
 
 ### 3. 路径初始化与模型准备 (`setup_paths.py`)
 

@@ -206,6 +206,20 @@ flowchart TB
 
 ## 💻 环境要求与安装
 
+### 0. 第一步（运行技能前必做）— 安装 BrowserSkill (`bsk`) 依赖（兼容 Windows 与 macOS）
+
+在运行任何表格提取命令前，第一步先为当前电脑安装或校验 **BrowserSkill (`bsk`)** 依赖（零第三方 Python 依赖，自动兼容 **Windows** 与 **macOS** / Linux，已安装则自动跳过）：
+
+```bash
+python setup_env.py --browserskill-only
+# 或直接运行独立安装器：
+python scripts/browserskill_setup.py install
+```
+
+- **Windows**：自动识别 x64 / ARM64，优先通过 PowerShell 执行官方 `install.ps1` 安装 `bsk.exe` 至 `%USERPROFILE%\.local\bin` 并加入用户 `PATH`；若受阻自动回退 Python 下载 GitHub Releases `.zip` 并校验 SHA-256。
+- **macOS / Linux**：优先通过 `sh` 执行官方 `install.sh` 安装 `bsk` 至 `~/.local/bin`；若受阻自动回退 Python 下载 `.tar.gz` 并校验 SHA-256。
+- 安装后会自动执行 `bsk doctor` 与状态校验（`python scripts/browserskill_setup.py status --json`）；若浏览器扩展尚未连接，按提示前往 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 安装启用即可。
+
 ### 1. 基础环境
 - **操作系统**：macOS (Apple Silicon / Intel)、Linux、Windows 10/11
 - **Python 版本**：Python 3.9 及以上（推荐 Python 3.10 或 3.11）
@@ -223,13 +237,16 @@ flowchart TB
 git clone https://github.com/ZRyanX/zotero-table-extractor.git
 cd zotero-table-extractor
 
-# 一键安装核心依赖、本地 PDF 多引擎、在线爬虫、Playwright Chromium 与 ONNX 模型
+# 第一步安装/校验 BrowserSkill (bsk)，随后安装核心依赖、本地 PDF 多引擎、在线爬虫、Playwright Chromium 与 ONNX 模型
 python setup_env.py
+
+# 仅执行第一步：安装/校验 BrowserSkill (bsk) 依赖
+python setup_env.py --browserskill-only
 
 # 额外安装重量级离线兜底引擎（IBM Docling + Camelot）
 python setup_env.py --all
 
-# 仅检查当前环境就绪状态（模块导入、Chromium、ONNX 模型、config.json）
+# 仅检查当前环境就绪状态（BrowserSkill、模块导入、Chromium、ONNX 模型、config.json）
 python setup_env.py --check
 ```
 

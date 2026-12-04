@@ -494,6 +494,17 @@ def show_status():
     print(f"  • MINERU TOKEN / KEY        : {m_status}")
     cli_stat = f"{COLOR_GREEN}[已就绪 ({cli_bin})]{COLOR_RESET}" if cli_bin else f"{COLOR_GRAY}[未安装 (npm i -g mineru-open-api)]{COLOR_RESET}"
     print(f"  • MINERU OPEN API CLI       : {cli_stat}")
+    try:
+        from scripts.browserskill_setup import check_browserskill_status
+        bsk_st = check_browserskill_status(auto_start=False)
+    except Exception:
+        bsk_st = {}
+    if bsk_st.get("available"):
+        ext_tag = "扩展已连接" if bsk_st.get("browser_connected") else "扩展未连接"
+        bsk_stat = f"{COLOR_GREEN}[已安装 {bsk_st.get('version') or ''} ({bsk_st.get('bsk_path')}), {ext_tag}]{COLOR_RESET}"
+    else:
+        bsk_stat = f"{COLOR_YELLOW}[未安装 (运行 python setup_env.py --browserskill-only)]{COLOR_RESET}"
+    print(f"  • BROWSERSKILL (bsk) CLI    : {bsk_stat}")
     els = cfg.get("ELSEVIER_API_KEY", "")
     e_status = f"{COLOR_GREEN}[已配置]{COLOR_RESET}" if els else f"{COLOR_YELLOW}[未配置]{COLOR_RESET}"
     print(f"  • ELSEVIER API KEY          : {e_status}")

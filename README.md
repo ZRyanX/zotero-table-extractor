@@ -216,6 +216,20 @@ flowchart TB
 
 ## 💻 Requirements & Installation
 
+### 0. Step 1 (Before Running the Skill) — Install BrowserSkill (`bsk`) Dependency (Windows & macOS)
+
+Before running any extraction workflow, **Step 1** ensures the cross-platform **BrowserSkill (`bsk`)** CLI dependency is installed and verified for your OS (uses Python stdlib only and skips reinstallation if already present):
+
+```bash
+python setup_env.py --browserskill-only
+# Or call the standalone setup helper directly:
+python scripts/browserskill_setup.py install
+```
+
+- **Windows (x64 / ARM64)**: Detects architecture (including WOW64), runs the official PowerShell `install.ps1` into `%USERPROFILE%\.local\bin` and updates `PATH`, with a SHA-256 verified `.zip` Python fallback.
+- **macOS (Apple Silicon / Intel) & Linux**: Runs `sh` + official `install.sh` into `~/.local/bin`, with a SHA-256 verified `.tar.gz` Python fallback.
+- Automatically runs `bsk doctor` and reports status (`python scripts/browserskill_setup.py status --json`). If the browser extension is not connected yet, install/enable it from [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) or [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg). You can also pass `--install-bsk` or `--no-bsk` directly to `extract_zotero_table.py` / `batch_run.py`.
+
 ### 1. System Requirements
 - **OS**: macOS (Apple Silicon / Intel), Linux, Windows 10/11
 - **Python**: Python 3.9+ (Python 3.10 or 3.11 recommended)
@@ -239,13 +253,16 @@ Needed only if you want `Camelot` or `tesseract`-backed OCR fallbacks (`img2tabl
 git clone https://github.com/ZRyanX/zotero-table-extractor.git
 cd zotero-table-extractor
 
-# Install core + local PDF engines + online scrapers + Playwright Chromium + ONNX models
+# Step 1 (BrowserSkill bsk) + core + local PDF engines + online scrapers + Playwright Chromium + ONNX models
 python setup_env.py
+
+# Step 1 only: install/verify BrowserSkill (bsk) dependency
+python setup_env.py --browserskill-only
 
 # Include heavy optional engines too (IBM Docling + Camelot)
 python setup_env.py --all
 
-# Check environment readiness (imports, Chromium, models, config.json)
+# Check environment readiness (BrowserSkill, imports, Chromium, models, config.json)
 python setup_env.py --check
 ```
 
@@ -495,6 +512,7 @@ zotero-table-extractor/
 ├── README.zh-CN.md                   # Simplified Chinese documentation
 ├── SKILL.md                          # AI Skill specification, pipeline & CLI/config reference
 ├── LICENSE                           # Apache License 2.0
+├── setup_env.py                      # Cross-platform Step 1 (BrowserSkill) + full dependency installer/checker
 ├── update.py                         # Zero-overwrite online skill updater
 ├── setup_paths.py                    # Cross-platform setup & ONNX model downloader
 ├── requirements.txt                  # Core & optional Python dependencies
@@ -523,6 +541,7 @@ zotero-table-extractor/
     ├── system_detector.py            # Cross-platform OS/path detection (macOS/Linux/Windows)
     ├── env_detector.py               # Backward-compatible system_detector alias
     ├── common.py                     # Config loader, companion creds, file locks, WAL snapshots
+    ├── browserskill_setup.py         # Cross-platform BrowserSkill (bsk) installer & readiness checker (Win/macOS/Linux)
     ├── playwright_utils.py           # Chromium executable discovery
     ├── login.py                      # Interactive CNKI / Publisher / Crawl4AI login wizard
     ├── llm_reasoner.py               # LLM table reasoner & semantic equivalence gate (arXiv 2603.18652)

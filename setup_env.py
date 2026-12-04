@@ -4,11 +4,12 @@ setup_env.py — Cross-platform one-command environment & dependency installer/c
 for Zotero Table Extractor (Windows / macOS / Linux).
 
 Usage:
-  python setup_env.py                  # Install core + online + local PDF engines, Playwright Chromium & ONNX models
-  python setup_env.py --all            # Also install heavy optional engines (docling, camelot-py[cv])
-  python setup_env.py --check          # Read-only readiness audit (imports, Chromium, models, config keys)
-  python setup_env.py --check --json   # Machine-readable JSON readiness report
-  python setup_env.py --system-deps    # Also attempt OS package install (macOS Homebrew ghostscript/tesseract)
+  python setup_env.py                      # Step 1: BrowserSkill (Win/macOS) + core/PDF/online deps, Chromium & ONNX models
+  python setup_env.py --browserskill-only  # Run Step 1 only: install/verify BrowserSkill (bsk) for Windows/macOS/Linux
+  python setup_env.py --all                # Also install heavy optional engines (docling, camelot-py[cv])
+  python setup_env.py --check              # Read-only readiness audit (BrowserSkill, imports, Chromium, models, config)
+  python setup_env.py --check --json       # Machine-readable JSON readiness report
+  python setup_env.py --system-deps        # Also attempt OS package install (macOS Homebrew ghostscript/tesseract)
 """
 
 from __future__ import annotations
@@ -259,6 +260,44 @@ def install_patchright_chromium(dry_run: bool = False) -> bool:
     return proc.returncode == 0
 
 
+def _load_browserskill_setup():
+    try:
+        from scripts import browserskill_setup
+        return browserskill_setup
+    except ImportError:
+        scripts_dir = str(ROOT_DIR / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import browserskill_setup
+        return browserskill_setup
+
+
+def install_browserskill_dep(
+    dry_run: bool = False,
+    force: bool = False,
+    check_only: bool = False,
+    skip_doctor: bool = False,
+    install_dir: Optional[str] = None,
+    version: Optional[str] = None,
+) -> Dict[str, object]:
+    """Step 1: Ensure BrowserSkill (bsk) CLI dependency is installed (Windows/macOS/Linux)."""
+    bsk_mod = _load_browserskill_setup()
+    if not dry_run:
+        print("\n[setup_env] Step 1: Checking/installing BrowserSkill (bsk) dependency (Windows/macOS/Linux)...")
+    info = bsk_mod.install_browserskill(
+        install_dir=install_dir,
+        version=version,
+        force=force,
+        check_only=check_only,
+        run_doctor=not skip_doctor,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        for note in info.get("notes") or []:
+            print(note)
+    return info
+
+
 def install_onnx_models(dry_run: bool = False) -> bool:
     cmd = [sys.executable, str(ROOT_DIR / "setup_paths.py"), "--download-models"]
     if dry_run:
@@ -354,6 +393,12 @@ def check_readiness() -> Dict[str, object]:
             pass
 
     sys_tools = check_or_install_system_deps(install=False)
+    bsk_status: Dict[str, object] = {}
+    try:
+        bsk_mod = _load_browserskill_setup()
+        bsk_status = bsk_mod.check_browserskill_status(auto_start=False)
+    except Exception as exc:
+        bsk_status = {"available": False, "ready": False, "message": str(exc)}
     popo_status: Dict[str, object] = {}
     try:
         from scripts.mineru_popo import get_popo_readiness
@@ -369,6 +414,7 @@ def check_readiness() -> Dict[str, object]:
         "executable": sys.executable,
         "core_ready": core_ok,
         "pdf_engines_ready": pdf_ok,
+        "browserskill": bsk_status,
         "playwright_chromium": bool(chromium_path),
         "playwright_chromium_path": chromium_path,
         "patchright_available": patchright_available,
@@ -386,6 +432,11 @@ def _print_readiness(report: Dict[str, object]) -> None:
     print(f"\n=== Zotero Table Extractor Environment Readiness ({report['os']}, Python {report['python']}) ===")
     print(f"Executable : {report['executable']}")
     print(f"Core Ready : {report['core_ready']} | PDF Engines Ready: {report['pdf_engines_ready']}")
+    bsk_info = report.get("browserskill") or {}
+    print(
+        f"BrowserSkill: installed={bsk_info.get('available', False)} ({bsk_info.get('version') or 'not found'}), "
+        f"daemon={bsk_info.get('daemon_running', False)}, extension={bsk_info.get('browser_connected', False)}"
+    )
     print(f"Chromium   : {report['playwright_chromium']} ({report.get('playwright_chromium_path') or 'not found'})")
     print(f"Stealth    : {report.get('stealth_browser_engine', 'playwright')} (patchright_available={report.get('patchright_available', False)})")
     popo_info = report.get("mineru_popo") or {}
@@ -408,7 +459,24 @@ def main() -> int:
         description="Cross-platform dependency, Playwright, ONNX model & readiness setup for Zotero Table Extractor"
     )
     parser.add_argument("--check", action="store_true", help="Run read-only environment readiness check")
-    parser.add_argument("--json", action="store_true", help="Output readiness report as JSON (with --check)")
+    parser.add_argument("--json", action="store_true", help="Output readiness/install report as JSON (with --check or --browserskill-only)")
+    parser.add_argument(
+        "--browserskill-only",
+        "--bsk-only",
+        dest="browserskill_only",
+        action="store_true",
+        help="Run Step 1 only: install/verify BrowserSkill (bsk) dependency for Windows/macOS/Linux",
+    )
+    parser.add_argument(
+        "--skip-browserskill",
+        action="store_true",
+        help="Skip Step 1 BrowserSkill (bsk) CLI dependency check/installation",
+    )
+    parser.add_argument(
+        "--force-browserskill",
+        action="store_true",
+        help="Reinstall BrowserSkill (bsk) even if it is already installed",
+    )
     parser.add_argument("--all", action="store_true", help="Install heavy optional engines too (docling, camelot-py[cv])")
     parser.add_argument("--with-docling", action="store_true", help="Also install IBM Docling")
     parser.add_argument("--with-camelot", action="store_true", help="Also install Camelot")
@@ -431,6 +499,37 @@ def main() -> int:
         else:
             _print_readiness(report)
         return 0 if report["core_ready"] else 1
+
+    if args.browserskill_only:
+        try:
+            bsk_info = install_browserskill_dep(
+                dry_run=args.dry_run,
+                force=args.force_browserskill,
+            )
+        except Exception as exc:
+            if args.json:
+                print(json.dumps({"installed": False, "ready": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            else:
+                print(f"[FAIL] BrowserSkill (bsk) installation failed: {exc}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(bsk_info, ensure_ascii=False, indent=2))
+        elif not args.dry_run:
+            _load_browserskill_setup()._print_install_report(bsk_info)
+        return 0 if (args.dry_run or bsk_info.get("installed")) else 1
+
+    # Step 1 before everything else: install/verify BrowserSkill (bsk) dependency
+    if not args.skip_browserskill:
+        try:
+            bsk_info = install_browserskill_dep(
+                dry_run=args.dry_run,
+                force=args.force_browserskill,
+            )
+            if not args.dry_run:
+                _load_browserskill_setup()._print_install_report(bsk_info)
+        except Exception as exc:
+            print(f"\n[WARN] Step 1 BrowserSkill (bsk) setup did not complete: {exc}")
+            print("       Continuing with Python/Chromium/model setup; retry with `python setup_env.py --browserskill-only`.")
 
     index_url = _get_index_url(args.mirror)
     res = install_python_deps(
