@@ -3948,6 +3948,11 @@ def _scrapling_fetch_html(url, extra_kwargs=None):
     fetch_kwargs = {
         "headless": True,
         "network_idle": False,
+        # Scrapling 0.5.4 起 load_dom 默认 False（只等
+        # domcontentloaded），晚注入的补充链接会被静默漏掉；
+        # 钉 True 恢复完整 DOM。旧版无此字段时会被下方
+        # allowed_keys 过滤掉，无副作用。
+        "load_dom": True,
         "solve_cloudflare": True,
         "hide_canvas": True,
         "block_webrtc": True,

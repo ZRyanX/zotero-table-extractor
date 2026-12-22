@@ -70,7 +70,8 @@ PDF_ENGINE_PACKAGES = [
 
 ONLINE_EXT_PACKAGES = [
     "patchright>=1.49.0",
-    "scrapling>=0.2.0",
+    # >=0.5.4: drops vulnerable orjson; load_dom default changed (pinned in code)
+    "scrapling>=0.5.4",
     "crawl4ai>=0.3.0",
     "pyzotero>=1.5.0",
 ]
