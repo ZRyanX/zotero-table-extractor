@@ -35,7 +35,7 @@ docling>=2.0.0
 
 # Optional / Extended Scrapers & External Binaries:
 # patchright>=1.49.0  # Recommended stealth Playwright drop-in (auto-preferred for self-launched browsers)
-# scrapling>=0.2.0
+# scrapling>=0.5.4  # >=0.5.4 drops vulnerable orjson; load_dom default changed (pinned in code)
 # crawl4ai>=0.3.0
 # Optional MinerU-Popo 4B post-processing runtime (disabled by default; hardware-auto CUDA/Apple Silicon):
 # transformers>=4.49.0
