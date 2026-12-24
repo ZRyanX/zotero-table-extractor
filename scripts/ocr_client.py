@@ -2195,7 +2195,10 @@ def compute_adaptive_ocr_timeout(
         max_timeout = 2400
     page_count = 0
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(file_path) as doc:
             page_count = len(doc)
     except Exception:

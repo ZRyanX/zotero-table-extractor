@@ -399,7 +399,10 @@ def _render_table_boundary_image_b64(pdf_path: Optional[str], page_idx: Optional
     if not pdf_path or page_idx is None or not os.path.isfile(pdf_path):
         return None
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
 
         with fitz.open(pdf_path) as doc:
             if page_idx < 0 or page_idx >= len(doc):

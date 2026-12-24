@@ -414,7 +414,10 @@ def get_doi_from_pdf_content(pdf_path):
     Fallback method using PyMuPDF (fitz) to extract DOI from PDF metadata/text.
     """
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(pdf_path) as doc:
             # 1. Check metadata
             if doc.metadata:
@@ -755,7 +758,10 @@ def get_cnki_url_from_pdf_content(pdf_path):
     Scans the PDF metadata and first few pages for CNKI URLs (e.g. link.cnki.net or kns.cnki.net).
     """
     try:
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
         with fitz.open(pdf_path) as doc:
             cnki_pattern = re.compile(r'https?://(?:link|kns)\.cnki\.net/[^\s\]\)\u4e00-\u9fa5]+', re.IGNORECASE)
             for i in range(min(5, len(doc))):

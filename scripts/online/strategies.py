@@ -1143,9 +1143,12 @@ def extract_elsevier_supplementary_tables(doi, api_key, insttoken="", proxies=No
     import xml.etree.ElementTree as ET
     import pandas as pd
     try:
-        import fitz
+        import pymupdf as fitz
     except ImportError:
-        fitz = None
+        try:
+            import fitz
+        except ImportError:
+            fitz = None
         
     supplementary_dfs = []
     if not api_key or (cancel_event is not None and cancel_event.is_set()):
@@ -1422,9 +1425,12 @@ def _parse_supplementary_bytes(content_bytes, filename, content_type="", _depth=
     import xml.etree.ElementTree as ET
 
     try:
-        import fitz
+        import pymupdf as fitz
     except ImportError:
-        fitz = None
+        try:
+            import fitz
+        except ImportError:
+            fitz = None
 
     if not content_bytes:
         return []
@@ -2165,9 +2171,12 @@ def extract_general_supplementary_tables(url, cancel_event=None, max_timeout=30,
     import xml.etree.ElementTree as ET
     import pandas as pd
     try:
-        import fitz
+        import pymupdf as fitz
     except ImportError:
-        fitz = None
+        try:
+            import fitz
+        except ImportError:
+            fitz = None
 
     if cancel_event is not None and cancel_event.is_set():
         return []
