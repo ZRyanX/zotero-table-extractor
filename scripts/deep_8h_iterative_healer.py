@@ -22,7 +22,10 @@ import time
 import json
 import sqlite3
 import re
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
 import pandas as pd
 from typing import List, Dict, Any
 

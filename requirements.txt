@@ -1,5 +1,5 @@
 # Core PDF & Table Extraction
-pymupdf>=1.23.0
+pymupdf>=1.24.3  # pymupdf import name since 1.24.3; fitz alias deprecated in 2.x
 pdfplumber>=0.10.0
 camelot-py[cv]>=0.11.0
 pandas>=2.0.0

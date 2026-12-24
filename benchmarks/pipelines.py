@@ -24,7 +24,10 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 
 import pandas as pd
-import fitz
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
 
 # Ensure scripts directory is on sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent

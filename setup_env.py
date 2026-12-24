@@ -44,7 +44,8 @@ if sys.platform.startswith("win"):
         pass
 
 CORE_PACKAGES = [
-    "pymupdf>=1.23.0",
+    # >=1.24.3: pymupdf import name; fitz alias deprecated in 2.x
+    "pymupdf>=1.24.3",
     "pandas>=2.0.0",
     "openpyxl>=3.1.0",
     "requests>=2.28.0",
@@ -94,7 +95,7 @@ POPO_OPTIONAL_PACKAGES = [
 # Preload onnxruntime before torch/gmft in check_readiness to avoid Windows DLL init 0xC0000005
 CHECK_MODULES: List[Tuple[str, str, str]] = [
     ("onnxruntime", "onnxruntime", "core"),
-    ("fitz", "pymupdf", "core"),
+    ("pymupdf", "pymupdf", "core"),
     ("pandas", "pandas", "core"),
     ("openpyxl", "openpyxl", "core"),
     ("requests", "requests", "core"),
