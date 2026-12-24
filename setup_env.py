@@ -387,6 +387,7 @@ def check_readiness() -> Dict[str, object]:
                 "MINERU_TOKEN",
                 "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN",
                 "ELSEVIER_API_KEY",
+                "SPRINGER_API_KEY",
                 "FIRECRAWL_API_KEY",
                 "LLM_API_KEY",
             ):

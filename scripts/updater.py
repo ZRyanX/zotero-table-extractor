@@ -1124,6 +1124,7 @@ class SkillUpdater:
             "FIRECRAWL_API_KEY",
             "ELSEVIER_API_KEY",
             "ELSEVIER_INSTTOKEN",
+            "SPRINGER_API_KEY",
             "OPENALEX_API_KEY",
             "CORE_API_KEY",
             "PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN",

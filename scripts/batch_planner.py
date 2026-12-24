@@ -25,22 +25,39 @@ try:
 except ImportError:
     import fitz
 
-# 复用在线提取图中的元数据解析节点（保持单一实现）
+# 复用在线提取图中的元数据解析节点与 Springer TDM 判定（保持单一实现）
 try:
     from .online.graph import ResolveMetadataNode
+    from .online.strategies import is_springer_nature_target, is_springer_tdm_configured
 except ImportError:
     try:
         from online.graph import ResolveMetadataNode
+        from online.strategies import is_springer_nature_target, is_springer_tdm_configured
     except ImportError:
         import sys
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from online.graph import ResolveMetadataNode
+        from online.strategies import is_springer_nature_target, is_springer_tdm_configured
 
 
-def _classify_publisher(url, is_cnki):
-    """根据落地 URL 域名对出版社渠道分组。"""
+_ELSEVIER_DOI_PREFIXES = (
+    "10.1016/", "10.1006/", "10.1053/", "10.1067/", "10.1078/", "10.1383/", "10.1517/",
+)
+
+
+def _classify_publisher(url, is_cnki, doi=None):
+    """根据落地 URL 域名与 DOI 前缀对出版社渠道分组。"""
     if is_cnki:
         return "cnki"
+    if doi:
+        low_doi = str(doi).strip().lower()
+        if low_doi.startswith("doi:"):
+            low_doi = low_doi[4:].strip()
+        low_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", low_doi)
+        if any(low_doi.startswith(p) for p in _ELSEVIER_DOI_PREFIXES):
+            return "elsevier"
+        if is_springer_nature_target(doi=low_doi):
+            return "springer"
     if not url:
         return "none"
     domain = urllib.parse.urlparse(url).netloc.lower()
@@ -48,7 +65,7 @@ def _classify_publisher(url, is_cnki):
         return "cnki"
     if "sciencedirect.com" in domain or "elsevier.com" in domain:
         return "elsevier"
-    if "springer.com" in domain or "springerlink" in domain or "nature.com" in domain:
+    if is_springer_nature_target(url=url) or "springerlink" in domain:
         return "springer"
     if "wiley.com" in domain:
         return "wiley"
@@ -109,8 +126,13 @@ def analyze_pdf(pdf_path, db_path=None, api_key=None):
                 break
 
     # 4. 渠道分组与策略建议
-    plan["publisher"] = _classify_publisher(plan.get("url"), plan.get("is_cnki"))
+    plan["publisher"] = _classify_publisher(plan.get("url"), plan.get("is_cnki"), doi=plan.get("doi"))
     plan["online_viable"] = bool(plan.get("url") or plan.get("doi"))
+    plan["springer_tdm_fast"] = bool(
+        plan.get("doi")
+        and is_springer_nature_target(doi=plan.get("doi"), url=plan.get("url"))
+        and is_springer_tdm_configured()
+    )
     return plan
 
 
@@ -148,7 +170,9 @@ def analyze_batch(pdf_files, db_path=None, api_key=None, max_workers=8):
         dist[plan["publisher"]] = dist.get(plan["publisher"], 0) + 1
     online_cnt = sum(1 for plan in plans.values() if plan["online_viable"])
     scanned_cnt = sum(1 for plan in plans.values() if plan["is_scanned"])
-    print(f"[Planner] 预分析完成: {len(plans)} 篇 | 可在线抓取 {online_cnt} 篇 | "
+    tdm_cnt = sum(1 for plan in plans.values() if plan.get("springer_tdm_fast"))
+    tdm_note = f" | Springer TDM 快车道 {tdm_cnt} 篇" if tdm_cnt else ""
+    print(f"[Planner] 预分析完成: {len(plans)} 篇 | 可在线抓取 {online_cnt} 篇{tdm_note} | "
           f"扫描版 {scanned_cnt} 篇 | 渠道分布: {dist}")
     return plans
 

@@ -522,6 +522,7 @@ def call_journal_supp_downloader(doi_or_url: str, output_dir: str) -> bool:
         for _k in (
             "ELSEVIER_API_KEY",
             "ELSEVIER_INSTTOKEN",
+            "SPRINGER_API_KEY",
             "UNPAYWALL_EMAIL",
             "CROSSREF_EMAIL",
             "OPENALEX_API_KEY",
@@ -1113,18 +1114,33 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
             elif effective_plan.get('doi') or effective_plan.get('url') or effective_plan.get('item_type') or effective_plan.get('title'):
                 _pre_for_online = dict(effective_plan)
                 _pre_for_online['_partial_meta'] = True
-            res = online.extract_tables_online(
-                pdf_path=orig_pdf_path,
-                table_idx=getattr(args, 'table_idx', 'all'),
-                db_path=getattr(args, 'db_path', None),
-                api_key=getattr(args, 'firecrawl_key', None),
-                cnki_strategy=getattr(args, 'cnki_strategy', 'auto'),
-                headed=getattr(args, 'headed', False),
-                user_data_dir=getattr(args, 'user_data_dir', None),
-                pre_resolved=_pre_for_online,
-                race=not getattr(args, 'sequential', False),
-                cancel_event=None,
-            )
+            try:
+                res = online.extract_tables_online(
+                    pdf_path=orig_pdf_path,
+                    table_idx=getattr(args, 'table_idx', 'all'),
+                    db_path=getattr(args, 'db_path', None),
+                    api_key=getattr(args, 'firecrawl_key', None),
+                    cnki_strategy=getattr(args, 'cnki_strategy', 'auto'),
+                    headed=getattr(args, 'headed', False),
+                    user_data_dir=getattr(args, 'user_data_dir', None),
+                    pre_resolved=_pre_for_online,
+                    race=not getattr(args, 'sequential', False),
+                    cancel_event=None,
+                    skip_supplementary=getattr(args, 'skip_supplementary', False),
+                )
+            except TypeError:
+                res = online.extract_tables_online(
+                    pdf_path=orig_pdf_path,
+                    table_idx=getattr(args, 'table_idx', 'all'),
+                    db_path=getattr(args, 'db_path', None),
+                    api_key=getattr(args, 'firecrawl_key', None),
+                    cnki_strategy=getattr(args, 'cnki_strategy', 'auto'),
+                    headed=getattr(args, 'headed', False),
+                    user_data_dir=getattr(args, 'user_data_dir', None),
+                    pre_resolved=_pre_for_online,
+                    race=not getattr(args, 'sequential', False),
+                    cancel_event=None,
+                )
             if res and isinstance(res, tuple):
                 online_dfs = list(res[0] or [])
                 online_title = res[1]
@@ -1232,6 +1248,9 @@ def _do_process_single_pdf_impl(pdf_path, orig_pdf_path, args, is_batch=False, p
                     # Elsevier Object API mmcN 附表编号映射（如 Supplementary Table mmc2-Sheet1 -> Table S2）
                     for m_mmc in re.finditer(r'\bmmc(\d+)\b', raw_s, re.IGNORECASE):
                         _register_supp_family(m_mmc.group(1))
+                    # Springer Nature MOESMN 附表编号映射（如 MOESM1_ESM -> Table S1）
+                    for m_moesm in re.finditer(r'\bmoesm(\d+)\b', raw_s, re.IGNORECASE):
+                        _register_supp_family(m_moesm.group(1))
 
                     for check_lbl in candidates_lbl:
                         if not check_lbl:
@@ -1804,6 +1823,7 @@ def main():
     
     parser.add_argument("--db-path", help="Path to zotero.sqlite database (optional)")
     parser.add_argument("--firecrawl-key", help="Firecrawl API Key (optional)")
+    parser.add_argument("--springer-key", help="Springer Nature Full Text (TDM) API Key (optional)")
     parser.add_argument("--online-only", action="store_true", help="Extract online only, do not fall back to PDF")
     parser.add_argument("--pdf-only", action="store_true", help="Skip online extraction and extract from PDF directly")
     parser.add_argument("--skip-supplementary", action="store_true", help="Skip extraction of supplementary/appendix tables")
@@ -1879,6 +1899,19 @@ def main():
     elif getattr(args, 'enable_popo', False):
         os.environ["MINERU_POPO_ENABLED"] = "auto"
 
+    if getattr(args, 'springer_key', None):
+        os.environ["SPRINGER_API_KEY"] = str(args.springer_key).strip()
+
+    def _normalize_bare_doi_to_url(raw_val: str) -> Optional[str]:
+        s = str(raw_val or "").strip()
+        if not s:
+            return None
+        if s.lower().startswith("doi:"):
+            s = s[4:].strip()
+        if re.match(r"^10\.\d{4,9}/\S+$", s):
+            return f"https://doi.org/{s}"
+        return None
+
     pdf_input = args.pdf
     pdf_list = []
 
@@ -1897,7 +1930,11 @@ def main():
                         elif line_str.startswith(("http://", "https://")):
                             pdf_list.append(line_str)
                         else:
-                            print(f"[Warning] .txt 清单第 {line_no} 行路径不存在或非 PDF，已跳过: {line_str}")
+                            doi_url = _normalize_bare_doi_to_url(line_str)
+                            if doi_url:
+                                pdf_list.append(doi_url)
+                            else:
+                                print(f"[Warning] .txt 清单第 {line_no} 行路径不存在或非 PDF/DOI，已跳过: {line_str}")
             except Exception as e:
                 print(f"Error reading path list file {pdf_input}: {e}")
                 sys.exit(1)
@@ -1910,12 +1947,18 @@ def main():
         if not pdf_list:
             pdf_list = sorted(glob.glob(os.path.join(pdf_input, "*.pdf")))
     else:
-        # 支持直接传入在线文献 URL
+        # 支持直接传入在线文献 URL 或裸 DOI（如 10.1007/s00126-020-00994-x）
         if pdf_input.startswith(("http://", "https://")):
             pdf_list = [pdf_input]
         else:
-            print(f"Error: 指定的路径或文件不存在: {pdf_input}")
-            sys.exit(1)
+            doi_url = _normalize_bare_doi_to_url(pdf_input)
+            if doi_url:
+                pdf_list = [doi_url]
+                if not getattr(args, 'doi', None):
+                    args.doi = doi_url[len("https://doi.org/"):]
+            else:
+                print(f"Error: 指定的路径或文件不存在: {pdf_input}")
+                sys.exit(1)
 
     if not pdf_list:
         print(f"Error: 未在指定输入路径找到任何有效 PDF 文件: {pdf_input}")

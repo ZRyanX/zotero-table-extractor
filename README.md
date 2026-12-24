@@ -67,7 +67,7 @@ Scientific tables—especially in earth sciences, geochemistry, materials scienc
 
 **Zotero Table Extractor** solves this with a resilient, dual-track architecture:
 
-1. **Online-First High-Fidelity Track**: Runs tiered concurrent racing across native structured sources (**arXiv HTML / ar5iv LaTeXML, NCBI PMC JATS XML, Elsevier XOCS XML**), publisher DOM adapters, **CNKI** (with `chndoi.org` dynamic rerouting), OA-gated **Firecrawl**, **Scrapling**, **Crawl4AI**, and **CDP-aware Playwright** (with `DevToolsActivePort` dynamic discovery and anti-bot Port Guard). Any missing or truncated tables are seamlessly supplemented by the local PDF pipeline and losslessly merged.
+1. **Online-First High-Fidelity Track**: Runs tiered concurrent racing across native structured sources (**Springer Nature TDM JATS XML browserless fast lane for `10.1007` etc., arXiv HTML / ar5iv LaTeXML, NCBI PMC JATS XML, Elsevier XOCS XML**), publisher DOM adapters, **CNKI** (with `chndoi.org` dynamic rerouting), OA-gated **Firecrawl**, **Scrapling**, **Crawl4AI**, and **CDP-aware Playwright** (with `DevToolsActivePort` dynamic discovery and anti-bot Port Guard). Any missing or truncated tables are seamlessly supplemented by the local PDF pipeline and losslessly merged.
 2. **Lossless Orientation & Structured PDF Primary Track**: Combines 0-latency vector text orientation checks with **TurboOCR (`doc_ori.onnx`)** for lossless `/Rotate` remediation on native PDFs (preserving vector text and structure trees). Routes native PDFs through **Tagged PDF / PDF/UA Structure Tree** fast-path → **MinerU Open API (CLI + REST dual-mode, `flash-extract`, DoH CDN self-healing)** → **Local Numeric Integrity Gate** → targeted **9-Engine Consensus Voting & IBM TEDS** topology arbitration.
 3. **3-Stage Visual AI & Offline Takeover**: Recovers unresolved, scanned, or low-confidence pages via **RapidTable (ONNX)** → **DocLayout-YOLO + PP-DocLayoutV3** layout ensemble / **PP-StructureV3** cropping into **PaddleOCR-VL-1.6** or **TeleOCR (vLLM)** → **IBM Docling (TableFormer)** pure CPU/Metal offline fallback, strictly guarded by anti-regression quality checks.
 4. **7-Stage Post-Processing, SMART Headers & Monotone DP Stitching**: Preserves MultiIndex hierarchies, flattens multi-level headers via **SMART** (`Category > Subcategory > Field [Unit]`), isolates **olmOCR 2-style footnotes**, escapes Excel formula injection, and stitches multi-page continuation tables via **MinerU 4-Way** criteria and **DeepDoc/MinerU 3-Way Monotone DP** column alignment.
@@ -85,7 +85,8 @@ Scientific tables—especially in earth sciences, geochemistry, materials scienc
   - **arXiv HTML / ar5iv (LaTeXML)**: Native structured HTML table extraction with zero OCR error.
   - **NCBI PMC Open Access JATS XML**: Direct NISO JATS XML parsing preserving full `rowspan`/`colspan`, nested sections, and footnotes.
   - **Elsevier XOCS XML**: Direct API access (`X-ELS-APIKey` + optional `X-ELS-InstToken`) with automatic PII-to-DOI resolution.
-  - **Grace Window**: When non-authoritative HTTP channels return early while `ArxivHTML`, `NCBIPMC`, or `ElsevierXML` is still running, the race controller grants a bounded grace window so complete XML tables are never preempted by partial page snippets.
+  - **Springer Nature TDM JATS XML (Browserless Fast Lane)**: For `10.1007` and Springer/Nature/BMC/Kluwer/Palgrave DOIs, configuring `SPRINGER_API_KEY` (or reusing `~/.scansci-pdf/config.json`) routes straight to `https://api.springernature.com/xmldata/jats` (~1–2s, zero browser startup, zero `link.springer.com` HTML scraping), parses full-text `<table-wrap>` tables plus MOESM electronic supplementary spreadsheets directly from JATS XML, and gracefully yields when an account lacks TDM rights (`python setup_paths.py --check-springer` probes institutional entitlement).
+  - **Grace Window**: When non-authoritative HTTP channels return early while `ArxivHTML`, `NCBIPMC`, `ElsevierXML`, or `SpringerTDM` is still running, the race controller grants a bounded grace window so complete XML tables are never preempted by partial page snippets.
 - **Broad Publisher DOM Coverage**: Tailored selectors and modal expansion for **Wiley, Springer/Nature** (including `idp.springer.com` institutional redirect recovery), **Taylor & Francis** (with CSV download support), **ACS, GeoSciWorld / Silverchair** (modal table expansion & deduplication), **MDPI, Copernicus XML, Frontiers, APS, IOP, OUP, Sage, De Gruyter, and Science**.
 - **CNKI (China National Knowledge Infrastructure) Pipeline**: Races `Scrapling` and `Crawl4AI` before falling back to `PlaywrightCNKI` (automated human-like slider drag, persistent cookies, and dynamic `chndoi.org` / `chinadoi.cn` rerouting). Automatically skips web scraping for pre-2020 Chinese PDFs (`is_pre_2020_chinese_paper`) that lack HTML full text.
 - **CDP Dynamic Port Discovery, Port Guard & Tab Concurrency (`cdp_detector.py`)**:
@@ -166,7 +167,7 @@ flowchart TB
         direction LR
         IN["Inputs & CLI<br/>extract_zotero_table / batch_run"] --> ORI["Tier-1 Orientation<br/>Native /Rotate · Scan 150dpi"]
         ORI --> ROUTE{"Pre-Check Gate"}
-        ROUTE -->|"--online (default)"| ON["Tier 1: arXiv · PMC · Elsevier XOCS<br/>Tier 2-4: Unpaywall · Crawl4AI · Firecrawl(OA) · CDP · CNKI"]
+        ROUTE -->|"--online (default)"| ON["Tier 1: Springer TDM · arXiv · PMC · Elsevier XOCS<br/>Tier 2-4: Unpaywall · Crawl4AI · Firecrawl(OA) · CDP · CNKI"]
         ON --> ON_GATE{"Match PDF<br/>Ledger?"}
         ON_GATE -->|"Complete / --online-only"| ON_OK["Verified Online Tables"]
         ON_GATE -->|"Missing / Truncated"| ON_MISS["Supplement via PDF"]
@@ -317,7 +318,7 @@ cp config.example.json config.json
 
 Key credentials and runtime switches can be injected via environment variables (which override `config.json`):
 - `PAPER_TABLES_DIR`, `ZOTERO_DIR`, `ZOTERO_ATTACHMENTS_BASE_DIR`
-- `ELSEVIER_API_KEY`, `ELSEVIER_INSTTOKEN`, `IS_CAMPUS_NETWORK`
+- `ELSEVIER_API_KEY`, `ELSEVIER_INSTTOKEN`, `SPRINGER_API_KEY` / `SPRINGER_NATURE_API_KEY`, `SPRINGER_TDM_ENABLED`, `NETWORK_PROXY` / `SCANSCI_PDF_PROXY`, `IS_CAMPUS_NETWORK`
 - `UNPAYWALL_EMAIL`, `CROSSREF_EMAIL`, `OPENALEX_API_KEY`, `CORE_API_KEY`
 - `FIRECRAWL_API_KEY`, `PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`
 - `MINERU_TOKEN`, `MINERU_API_KEY`, `MINERU_API_BASE`, `MINERU_USE_CLI`, `MINERU_CLI_PATH`, `MINERU_MODEL`, `MINERU_AGENT_BACKEND`, `MINERU_POLL_TIMEOUT`, `MINERU_TABLE_MERGE_ENABLE`
@@ -337,6 +338,8 @@ If left empty in `config.json` and env vars, `scripts/common.py` also safely che
 | `ZOTERO_DIR` / `ZOTERO_DB_PATH` / `ZOTERO_STORAGE_DIR` | string | `""` | Local Zotero data folder, `zotero.sqlite`, and `storage/` paths |
 | `SUPP_DOWNLOADER_SCRIPT` | string | `""` | Optional path to external `journal_downloader.py` supplementary fetcher |
 | `ELSEVIER_API_KEY` / `ELSEVIER_INSTTOKEN` | string | `""` | Elsevier Developer API key and institutional token (`X-ELS-InstToken`) |
+| `SPRINGER_API_KEY` / `SPRINGER_TDM_ENABLED` | string / bool | `""` / `true` | Springer Nature Full Text (TDM) API key (ORCID-affiliated institutional subscription; auto-reused from `~/.scansci-pdf/config.json`) and browserless JATS XML fast-lane toggle |
+| `NETWORK_PROXY` | string | `""` | Explicit HTTP/SOCKS proxy (Springer TDM ignores ambient `HTTP_PROXY`/`HTTPS_PROXY` unless this key or `SCANSCI_PDF_PROXY` is set, preserving campus IP auth) |
 | `IS_CAMPUS_NETWORK` | boolean | `false` | Indicates active campus/institutional network access |
 | `UNPAYWALL_EMAIL` / `CROSSREF_EMAIL` | string | `""` | Polite Pool contact emails for Unpaywall and Crossref APIs |
 | `OPENALEX_API_KEY` / `CORE_API_KEY` | string | `""` | Optional OpenAlex and CORE academic search API keys |
@@ -380,6 +383,7 @@ If left empty in `config.json` and env vars, `scripts/common.py` also safely che
   ```
 - **Baidu AIStudio (for `PaddleOCR-VL-1.6` & `PP-StructureV3`)**: Sign in at [aistudio.baidu.com](https://aistudio.baidu.com/), create an Access Token in User Center, and set `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN` or `$PADDLEOCR_ACCESS_TOKEN`.
 - **Elsevier ScienceDirect**: Register at [dev.elsevier.com](https://dev.elsevier.com/) to obtain `ELSEVIER_API_KEY` (and institutional `ELSEVIER_INSTTOKEN` if available).
+- **Springer Nature Full Text (TDM) API (Browserless Fast Lane for `10.1007` etc.)**: Register for free at [dev.springernature.com](https://dev.springernature.com/), affiliate your account with your institution via **ORCID** / campus email, create a Full Text (TDM) API key, and run `python setup_paths.py --springer-setup --springer-key "<KEY>"` (or `python setup_paths.py --check-springer` to verify entitlement). Keys already saved in `~/.scansci-pdf/config.json` are reused automatically.
 - **TeleOCR (Optional VLM Endpoint)**: Set `TELEOCR_API_BASE`, `TELEOCR_MODEL`, and optional `TELEOCR_API_KEY` for self-hosted vLLM / OpenAI-compatible vision endpoints.
 - **LLM Endpoints (Optional, for `--enable-llm`)**: Configure any OpenAI-compatible API (`LLM_API_BASE`, `LLM_API_KEY`, `LLM_MODEL`), a key-free local `localhost` endpoint (Ollama, vLLM, LMDeploy, SGLang), or use the built-in Agent Bridge (`agent_bridge.py`).
 - **Firecrawl (Optional)**: Obtain a key at [firecrawl.dev](https://www.firecrawl.dev/) for OA fallback scraping.
@@ -601,6 +605,7 @@ This project builds on and learns from outstanding open-source work across the d
 10. **[infiniflow / RAGFlow DeepDoc](https://github.com/infiniflow/ragflow)** — Cross-page column projection and monotone DP alignment inspiration.
 11. **[Microsoft Playwright](https://github.com/microsoft/playwright-python)**, **[D4Vinci / Scrapling](https://github.com/D4Vinci/Scrapling)**, **[UncleCode / Crawl4AI](https://github.com/unclecode/crawl4ai)**, and **[MendableAI / Firecrawl](https://github.com/mendableai/firecrawl)** — Dynamic browser automation and web extraction.
 12. **[openpyxl](https://foss.heptapod.net/openpyxl/openpyxl)**, **[urschrei / pyzotero](https://github.com/urschrei/pyzotero)**, and **[windingwind / zotero-better-notes](https://github.com/windingwind/zotero-better-notes)** — Rich-text Excel export and Zotero knowledge management integration.
+13. **[Rimagination / scansci-pdf](https://github.com/Rimagination/scansci-pdf)** — Inspiration for the Springer Nature TDM Full Text API browserless fast lane, institutional entitlement probing, hedged cascade, and companion credential interoperability.
 
 ---
 

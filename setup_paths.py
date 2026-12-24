@@ -14,6 +14,8 @@ setup_paths.py — Zotero Table Extractor 跨平台路径自定义与交互式�
   python setup_paths.py            # 交互式引导配置
   python setup_paths.py --auto     # 非交互式一键自动探测并保存推荐路径
   python setup_paths.py --show     # 查看当前各项路径配置与有效性状态
+  python setup_paths.py --check-springer # 探测 Springer Nature TDM API Key 机构全文权限
+  python setup_paths.py --springer-setup [--springer-key <KEY>] # 引导/保存并验证 Springer TDM API Key
   python setup_paths.py --reset    # 重置 config.json 为默认空白模板（自动预备份）
   python setup_paths.py --update   # 在线安全更新技能并平滑迁移配置（保留原私有信息）
   python setup_paths.py --check-update # 检查远端代码更新与本地缺失配置项
@@ -182,7 +184,7 @@ def load_existing_config() -> Dict[str, Any]:
             pass
     return {}
 
-def save_config(config_data: Dict[str, Any]):
+def save_config(config_data: Dict[str, Any], quiet: bool = False):
     """保存配置至 config.json。写入前自动创建安全备份并执行原子替换。"""
     try:
         # 优先引入 updater 的 ConfigBackupManager 建立版本化快照
@@ -206,7 +208,8 @@ def save_config(config_data: Dict[str, Any]):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_target, CONFIG_PATH)
-        c_print(f"\n[✓] 配置已安全写入并同步防护快照：{CONFIG_PATH}", COLOR_GREEN)
+        if not quiet:
+            c_print(f"\n[✓] 配置已安全写入并同步防护快照：{CONFIG_PATH}", COLOR_GREEN)
     finally:
         if os.path.exists(tmp_target):
             try:
@@ -371,6 +374,18 @@ def run_interactive_wizard():
         if e_in:
             cfg["ELSEVIER_API_KEY"] = e_in
 
+        # Springer Nature Full Text (TDM) API Key
+        old_sp = cfg.get("SPRINGER_API_KEY", "")
+        mask_sp = (old_sp[:4] + "..." + old_sp[-4:]) if len(old_sp) > 8 else (old_sp or "[未设置]")
+        c_print(
+            f"    Springer Nature TDM API Key (10.1007 等 Springer/Nature 论文免浏览器直取 JATS XML，\n"
+            f"    前往 https://dev.springernature.com/ 免费申请并用 ORCID/机构邮箱关联机构): 当前 {mask_sp}"
+        )
+        sp_in = input("    请输入新 Key (直接按 [Enter] 保持原样): ").strip()
+        if sp_in:
+            cfg["SPRINGER_API_KEY"] = sp_in
+            cfg["SPRINGER_TDM_ENABLED"] = True
+
         # Firecrawl API Key
         old_fc = cfg.get("FIRECRAWL_API_KEY", "")
         mask_fc = (old_fc[:4] + "..." + old_fc[-4:]) if len(old_fc) > 8 else (old_fc or "[未设置]")
@@ -508,6 +523,26 @@ def show_status():
     els = cfg.get("ELSEVIER_API_KEY", "")
     e_status = f"{COLOR_GREEN}[已配置]{COLOR_RESET}" if els else f"{COLOR_YELLOW}[未配置]{COLOR_RESET}"
     print(f"  • ELSEVIER API KEY          : {e_status}")
+    try:
+        from scripts.common import resolve_springer_api_key_info
+        sp_info = resolve_springer_api_key_info(cfg)
+    except Exception:
+        raw_sp = str(cfg.get("SPRINGER_API_KEY") or os.environ.get("SPRINGER_API_KEY") or "").strip()
+        sp_info = {
+            "configured": bool(raw_sp),
+            "enabled": bool(cfg.get("SPRINGER_TDM_ENABLED", True)),
+            "source": "config.json" if cfg.get("SPRINGER_API_KEY") else ("env" if raw_sp else ""),
+            "preview": "",
+        }
+    if sp_info.get("configured"):
+        sp_src = sp_info.get("source") or "config"
+        if sp_info.get("enabled", True):
+            sp_status = f"{COLOR_GREEN}[已配置 (来自 {sp_src}, 10.1007 免浏览器 TDM 快车道就绪)]{COLOR_RESET}"
+        else:
+            sp_status = f"{COLOR_YELLOW}[已配置但已禁用 (SPRINGER_TDM_ENABLED=false)]{COLOR_RESET}"
+    else:
+        sp_status = f"{COLOR_YELLOW}[未配置 (运行 python setup_paths.py --springer-setup 获取/校验)]{COLOR_RESET}"
+    print(f"  • SPRINGER TDM API KEY      : {sp_status}")
     z_sync = cfg.get("ZOTERO_SYNC_ENABLED", False)
     z_status = f"{COLOR_GREEN}[已启用]{COLOR_RESET}" if z_sync else f"{COLOR_GRAY}[已关闭 (默认)]{COLOR_RESET}"
     print(f"  • ZOTERO / BETTER-NOTES 联动: {z_status}")
@@ -604,10 +639,121 @@ def reset_to_template():
         c_print(f"[✗] 未找到模板文件：{EXAMPLE_CONFIG_PATH}", COLOR_RED)
 
 
+def run_springer_check(api_key: Optional[str] = None, as_json: bool = False) -> Dict[str, Any]:
+    """探测 Springer Nature Full Text (TDM) API Key 的机构全文订阅权限。"""
+    if ROOT_DIR not in sys.path:
+        sys.path.insert(0, ROOT_DIR)
+    scripts_dir = os.path.join(ROOT_DIR, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from scripts.common import load_config, resolve_springer_api_key_info
+    from scripts.online.strategies import validate_springer_key
+
+    cfg = load_config()
+    key_info = resolve_springer_api_key_info(cfg)
+    if as_json:
+        import contextlib
+        import io as _io
+        with contextlib.redirect_stdout(_io.StringIO()):
+            probe = validate_springer_key(api_key=api_key, config=cfg)
+    else:
+        probe = validate_springer_key(api_key=api_key, config=cfg)
+    report: Dict[str, Any] = {
+        "configured": bool(api_key) or bool(key_info.get("configured")),
+        "source": "cli" if api_key else key_info.get("source", ""),
+        "key_preview": (f"{api_key[:4]}...{api_key[-4:]}" if api_key and len(api_key) > 10 else ("***" if api_key else key_info.get("preview", ""))),
+        "tdm_enabled": probe.get("tdm_enabled", True),
+        "status": probe.get("status", "unknown"),
+        "entitled": bool(probe.get("entitled", False)),
+        "probe_doi": probe.get("probe_doi", ""),
+        "detail": probe.get("detail", ""),
+    }
+
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return report
+
+    c_print("=" * 72, COLOR_BLUE)
+    c_print("  🔬 Springer Nature Full Text (TDM) 权限与通道诊断", COLOR_BOLD + COLOR_CYAN)
+    c_print("=" * 72, COLOR_BLUE)
+    c_print(f"  • Key 来源       : {report['source'] or '[未配置]'} ({report['key_preview'] or '-'})")
+    c_print(f"  • TDM 开关       : {'已启用' if report['tdm_enabled'] else '已禁用 (SPRINGER_TDM_ENABLED=false)'}")
+    c_print(f"  • 探针闭源文章   : {report['probe_doi']}")
+    st = report["status"]
+    if st == "entitled":
+        c_print("  • 权限检测结果   : [✓ entitled] 机构订阅全文 TDM 权限可用！10.1007 等 Springer 论文将直通 JATS XML API（1-2 秒，无需浏览器）。", COLOR_GREEN)
+    elif st == "not_entitled":
+        c_print("  • 权限检测结果   : [! not_entitled] Key 有效，但对闭源订阅文章未返回全文 <body>。", COLOR_YELLOW)
+        c_print("    说明: 请确认已在 https://dev.springernature.com/ 用机构邮箱或 ORCID 关联具备 Springer TDM 订阅权的机构；", COLOR_GRAY)
+        c_print("          OA 权限 Key 仍可加速开放获取 Springer/BMC/Nature 论文，闭源文章会自动让位给浏览器/代理渠道。", COLOR_GRAY)
+    elif st == "invalid_key":
+        c_print("  • 权限检测结果   : [✗ invalid_key] API 拒绝该密钥 (HTTP 401)，请前往 https://dev.springernature.com/ 重新生成。", COLOR_RED)
+    elif st == "no_key":
+        c_print("  • 权限检测结果   : [!] 尚未配置 SPRINGER_API_KEY。", COLOR_YELLOW)
+        c_print("    运行 `python setup_paths.py --springer-setup` 查看申请步骤或 `--springer-setup --springer-key <KEY>` 一键保存并验证。", COLOR_CYAN)
+    else:
+        c_print(f"  • 权限检测结果   : [! {st}] {report['detail']}", COLOR_YELLOW)
+    c_print("=" * 72, COLOR_BLUE)
+    return report
+
+
+def run_springer_setup(api_key: Optional[str] = None, as_json: bool = False) -> Dict[str, Any]:
+    """引导或一键保存并验证 Springer Nature TDM API Key。"""
+    if ROOT_DIR not in sys.path:
+        sys.path.insert(0, ROOT_DIR)
+    if api_key:
+        cfg = load_existing_config()
+        cfg["SPRINGER_API_KEY"] = api_key.strip()
+        cfg["SPRINGER_TDM_ENABLED"] = True
+        save_config(cfg, quiet=as_json)
+        return run_springer_check(api_key=api_key.strip(), as_json=as_json)
+
+    scripts_dir = os.path.join(ROOT_DIR, "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from scripts.common import load_config, resolve_springer_api_key_info
+
+    cfg = load_config()
+    key_info = resolve_springer_api_key_info(cfg)
+    if key_info.get("configured"):
+        return run_springer_check(as_json=as_json)
+
+    guide = {
+        "status": "not_configured",
+        "portal_url": "https://dev.springernature.com/",
+        "steps": [
+            "1. 访问 Springer Nature 开发者门户: https://dev.springernature.com/",
+            "2. 注册或登录账号，使用机构邮箱并关联 ORCID（全文 TDM 订阅权限跟随所属机构）",
+            "3. 在 API Portal 创建 Full Text API / TDM 密钥（普通 key 或 key/metric 形式均可）",
+            "4. 若门户提示接受 TDM 条款或验证机构归属，按提示完成（需学校/机构订阅 Springer 且含 TDM 权限）",
+            "5. 运行一键保存并验证: python setup_paths.py --springer-setup --springer-key \"你的APIKey\"",
+            "   （若已使用 scansci-pdf 配置过 springer_api_key，本技能会自动复用 ~/.scansci-pdf/config.json）",
+        ],
+    }
+    if as_json:
+        print(json.dumps(guide, ensure_ascii=False, indent=2))
+        return guide
+
+    c_print("=" * 72, COLOR_BLUE)
+    c_print("  🚀 Springer Nature TDM API Key 配置向导（10.1007 论文免浏览器快车道）", COLOR_BOLD + COLOR_GREEN)
+    c_print("=" * 72, COLOR_BLUE)
+    for step in guide["steps"]:
+        c_print(f"  {step}")
+    c_print("─" * 72, COLOR_GRAY)
+    c_print("  配置后，10.1007 等 Springer Nature 论文将优先直通 Full Text JATS XML API（1-2 秒，无需启动浏览器），", COLOR_CYAN)
+    c_print("  同时自动提取 JATS XML 中的正文表格与 MOESM 电子补充表格；无机构权限时自动无感降级至常规渠道。", COLOR_CYAN)
+    c_print("=" * 72, COLOR_BLUE)
+    return guide
+
+
 def main():
     parser = argparse.ArgumentParser(description="Zotero Table Extractor 跨平台路径与环境初始化配置向导")
     parser.add_argument("--auto", action="store_true", help="非交互式一键自动探测并保存推荐路径")
     parser.add_argument("--show", "--status", action="store_true", help="查看当前各项路径的配置与有效性状态")
+    parser.add_argument("--check-springer", "--test-springer", dest="check_springer", action="store_true", help="使用已知闭源 10.1007 文章探测 Springer TDM API Key 机构全文权限")
+    parser.add_argument("--springer-setup", action="store_true", help="引导配置 Springer TDM API Key，配合 --springer-key 可一键写入并验证")
+    parser.add_argument("--springer-key", default="", help="配合 --springer-setup 或 --check-springer 使用的 Springer TDM API Key")
+    parser.add_argument("--json", action="store_true", help="以结构化 JSON 输出 Springer 诊断/向导结果")
     parser.add_argument("--reset", action="store_true", help="重置 config.json 为默认空白模板（操作前自动安全备份）")
     parser.add_argument("--update", action="store_true", help="在线安全更新技能并迁移新配置项（严格保留原 API Keys 与自定义路径）")
     parser.add_argument("--check-update", action="store_true", help="检查远端是否存在更新并检测缺失的配置项")
@@ -621,6 +767,10 @@ def main():
 
     if args.reset:
         reset_to_template()
+    elif args.check_springer:
+        run_springer_check(api_key=args.springer_key or None, as_json=args.json)
+    elif args.springer_setup:
+        run_springer_setup(api_key=args.springer_key or None, as_json=args.json)
     elif args.show:
         show_status()
     elif args.download_models:

@@ -66,7 +66,7 @@
 学术文献（尤其是地学、材料、化学、生物、医学等自然科学领域）中的表格往往存在**无边框/三线表、跨行跨列单元格、多数值挤压排版、上下标与正负公差、多级复合表头以及跨页续表（Continued tables）**等复杂排版特征。单一工具在面对上述排版时极易出现串行、漏列、表头坍缩或漏表问题。
 
 **Zotero Table Extractor** 是一套端到端的学术表格智能提取与重构引擎：
-1. **双轨驱动**：优先通过分层并发竞速（`race=True`）抓取 **arXiv HTML / ar5iv LaTeXML、NCBI PMC JATS XML、Elsevier XOCS XML**、各出版社 DOM、**CNKI**（含 `chndoi.org` 动态重路由）与 OA 门控 **Firecrawl / Scrapling / Crawl4AI / CDP Playwright**；若在线缺失或截断，无缝保留高保真在线表并由本地 PDF 管线补漏合并；
+1. **双轨驱动**：优先通过分层并发竞速（`race=True`）抓取 **Springer Nature TDM JATS XML（`10.1007` 等免浏览器快车道）、arXiv HTML / ar5iv LaTeXML、NCBI PMC JATS XML、Elsevier XOCS XML**、各出版社 DOM、**CNKI**（含 `chndoi.org` 动态重路由）与 OA 门控 **Firecrawl / Scrapling / Crawl4AI / CDP Playwright**；若在线缺失或截断，无缝保留高保真在线表并由本地 PDF 管线补漏合并；
 2. **无损方向校准与主抽取架构**：整合零时延矢量方向分析与 **TurboOCR (`doc_ori.onnx`)**，对旋转 Native PDF 无损重写 `/Rotate`；按「**Tagged PDF 结构树快速通道 → MinerU 结构化主抽取 (`mineru-open-api` CLI + REST + `flash-extract` + DoH 自愈) → 本地双向数值完整性门禁**」执行主抽取，未覆盖或开启传统模式时启用 **9 引擎投票与 IBM TEDS 拓扑仲裁**；
 3. **3 阶视觉 AI 接管与离线兜底**：支持 **RapidTable (ONNX)** 快速挽救、**DocLayout-YOLO + PP-DocLayoutV3** 双检集成或 **PP-StructureV3** 切图送入 **PaddleOCR-VL-1.6 / TeleOCR (vLLM)**，以及 **IBM Docling (TableFormer)** 本地 CPU/Metal 离线接管；
 4. **7 阶后处理、SMART 展平与单调 DP 拼接**：保留 MultiIndex、执行 **SMART 语义表头展平**（`Category > Subcategory > Field [Unit]`）、隔离 **olmOCR 2 风格尾注**、防御 Excel 公式注入，并以 **MinerU 4-Way 判定 + DeepDoc 单调 DP** 对齐合并跨页续表；
@@ -81,6 +81,7 @@
 - **权威全文数据源优先（含礼让窗口）**：
   - **arXiv HTML / ar5iv (LaTeXML)** 与 **NCBI PMC Open Access JATS XML**：免除 OCR 误差，完整保留 `rowspan`/`colspan` 与尾注；
   - **Elsevier XOCS XML**：支持 `X-ELS-APIKey` 与机构通行证 `X-ELS-InstToken`，自动反查 PII→DOI；
+  - **Springer Nature TDM JATS XML（免浏览器快车道）**：配置 `SPRINGER_API_KEY`（或自动继承 `~/.scansci-pdf/config.json`）后，`10.1007` 等 Springer / Nature / BMC / Kluwer 论文直通 `api.springernature.com/xmldata/jats`（1–2 秒，无需启动浏览器与抓取网页），一并解析 `<table-wrap>` 正文表与 MOESM 电子补充表格；提供 `python setup_paths.py --check-springer` 探测机构订阅 TDM 权限，无权限时自动无感让位给其他源；
   - 并发竞速中若普通网页片段先到达而权威 XML 通道仍在拉取，自动授予有界礼让窗口（Grace Window）防止不完整网页抢先胜出。
 - **广覆盖出版社 DOM 适配**：精细适配 **Wiley、Springer/Nature**（含 `idp.springer.com` 机构跳转恢复）、**Taylor & Francis**（含 CSV 下载）、**ACS、GeoSciWorld / Silverchair**（模态框展开与去重）、**MDPI、Copernicus XML、Frontiers、APS、IOP、OUP、Sage、De Gruyter、Science** 等。
 - **中国知网 (CNKI) 专线与 2020 年前中文文献门控**：`ScraplingCNKI` ∥ `Crawl4AICNKI` 竞速后回退 `PlaywrightCNKI`（含拟人滑块验证与 `chndoi.org`/`chinadoi.cn` 动态重路由）；2020 年前中文文献自动直通本地 PDF 管线。
@@ -156,7 +157,7 @@ flowchart TB
         direction LR
         IN["多态输入与 CLI 调度<br/>extract_zotero_table / batch_run"] --> ORI["Tier-1 无损旋转自愈<br/>Native /Rotate · 扫描 150dpi"]
         ORI --> ROUTE{"入口条件路由"}
-        ROUTE -->|"默认开启在线"| ON["Tier 1: arXiv · PMC · Elsevier XOCS<br/>Tier 2-4: Unpaywall · Crawl4AI · Firecrawl(OA) · CDP · CNKI"]
+        ROUTE -->|"默认开启在线"| ON["Tier 1: Springer TDM · arXiv · PMC · Elsevier XOCS<br/>Tier 2-4: Unpaywall · Crawl4AI · Firecrawl(OA) · CDP · CNKI"]
         ON --> ON_GATE{"覆盖全文<br/>表号?"}
         ON_GATE -->|"完整 / --online-only"| ON_OK["高保真在线表格"]
         ON_GATE -->|"缺失 / 截断"| ON_MISS["交由本地 PDF 补漏"]
@@ -287,7 +288,7 @@ cp config.example.json config.json
 
 ### 3. 环境变量与同伴凭据协同
 
-支持通过环境变量注入关键配置并覆盖 `config.json`（如 `PAPER_TABLES_DIR`、`ZOTERO_DIR`、`ELSEVIER_API_KEY`、`ELSEVIER_INSTTOKEN`、`IS_CAMPUS_NETWORK`、`UNPAYWALL_EMAIL`、`CROSSREF_EMAIL`、`OPENALEX_API_KEY`、`CORE_API_KEY`、`FIRECRAWL_API_KEY`、`PADDLEOCR_ACCESS_TOKEN`、`PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`、`MINERU_TOKEN`、`MINERU_API_KEY`、`MINERU_AGENT_BACKEND`、`MINERU_POLL_TIMEOUT`、`MINERU_TABLE_MERGE_ENABLE`、`OCR_ENGINE`、`TELEOCR_API_BASE`、`TELEOCR_MODEL`、`TELEOCR_API_KEY`、`DOCLAYOUT_ENGINE`、`OPENAI_API_KEY`、`LLM_API_KEY`、`LLM_API_BASE`、`LLM_TABLE_REASONER_ENABLED`、`ZOTERO_SYNC_ENABLED` 等）。
+支持通过环境变量注入关键配置并覆盖 `config.json`（如 `PAPER_TABLES_DIR`、`ZOTERO_DIR`、`ELSEVIER_API_KEY`、`ELSEVIER_INSTTOKEN`、`SPRINGER_API_KEY` / `SPRINGER_NATURE_API_KEY`、`SPRINGER_TDM_ENABLED`、`NETWORK_PROXY` / `SCANSCI_PDF_PROXY`、`IS_CAMPUS_NETWORK`、`UNPAYWALL_EMAIL`、`CROSSREF_EMAIL`、`OPENALEX_API_KEY`、`CORE_API_KEY`、`FIRECRAWL_API_KEY`、`PADDLEOCR_ACCESS_TOKEN`、`PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`、`MINERU_TOKEN`、`MINERU_API_KEY`、`MINERU_AGENT_BACKEND`、`MINERU_POLL_TIMEOUT`、`MINERU_TABLE_MERGE_ENABLE`、`OCR_ENGINE`、`TELEOCR_API_BASE`、`TELEOCR_MODEL`、`TELEOCR_API_KEY`、`DOCLAYOUT_ENGINE`、`OPENAI_API_KEY`、`LLM_API_KEY`、`LLM_API_BASE`、`LLM_TABLE_REASONER_ENABLED`、`ZOTERO_SYNC_ENABLED` 等）。
 
 当主配置与环境变量留空时，`scripts/common.py` 会自动安全读取同生态同伴工具配置（`~/.scansci-pdf/config.json`、`~/.journal_supp_downloader_profile/config.json`、`journal-supp-downloader/.env`），也可设置 `ZTE_DISABLE_COMPANION_CREDS=1` 禁用该协同回退。此外还支持运行时微调开关：`USE_LEGACY_VOTING=true`、`USE_DOC_ORIENTATION_CLASSIFY`、`ZOTERO_ATTACHMENTS_BASE_DIR`、`RAPID_TABLE_UNITABLE=0`、`AGENT_BRIDGE_DIR`。
 
@@ -308,6 +309,7 @@ cp config.example.json config.json
 - **TeleOCR（可选 VLM 端点）**：配置 `TELEOCR_API_BASE`、`TELEOCR_MODEL` 及可选 `TELEOCR_API_KEY`，以启用自托管 vLLM / OpenAI 兼容视觉推理端点。
 - **LLM 端点（可选，用于 `--enable-llm`）**：配置 `OPENAI_API_KEY`（或 `LLM_API_KEY`）与 `LLM_API_BASE`（默认 `"https://api.openai.com/v1"`，本地部署 OpenAI 兼容服务如 Ollama / vLLM 的 `localhost` 端点无需 API Key 即可运行）。
 - **Elsevier Developer Portal**：在 [dev.elsevier.com](https://dev.elsevier.com/) 申请 `ELSEVIER_API_KEY`（机构用户可配合 `ELSEVIER_INSTTOKEN`）。
+- **Springer Nature Developer Portal（`10.1007` 免浏览器快车道）**：在 [dev.springernature.com](https://dev.springernature.com/) 免费注册并用机构邮箱 / **ORCID** 关联所属机构，创建 Full Text (TDM) API Key 后运行 `python setup_paths.py --springer-setup --springer-key "你的APIKey"` 保存并验证权限（或运行 `python setup_paths.py --check-springer` 探测）；若本地已使用 `scansci-pdf` 配置 `springer_api_key`，本技能会自动复用 `~/.scansci-pdf/config.json`。
 - **Firecrawl（可选）**：在 [firecrawl.dev](https://www.firecrawl.dev/) 获取 Key，仅用于 OA 文献备用抽取。
 
 ### 6. 技能在线更新与配置防护机制 (`update.py`)
@@ -358,6 +360,8 @@ python scripts/extract_zotero_table.py --pdf "/path/to/paper.pdf" --output "/pat
 ```bash
 python scripts/extract_zotero_table.py --pdf "https://doi.org/10.1016/j.precamres.2021.106450" --output "./output"
 python scripts/extract_zotero_table.py --pdf "https://link.springer.com/article/10.1007/s00126-020-00994-x" --output "./output"
+# 亦支持直接传入裸 DOI（配置 SPRINGER_API_KEY 后 10.1007 直通 TDM JATS XML，免浏览器）
+python scripts/extract_zotero_table.py --pdf "10.1007/s00126-020-00994-x" --output "./output"
 ```
 
 ### 目录批量与路径清单批量提取
@@ -418,7 +422,7 @@ python scripts/verify_tables.py --root "/path/to/output_dir" [--fix] [--verbose]
 ## 🙏 鸣谢与参考开源项目
 
 感谢以下卓越开源项目对本项目的启发与赋能：
-[PaddleOCR (PP-StructureV3 / PP-DocLayoutV3 / PaddleOCR-VL)](https://github.com/PaddlePaddle/PaddleOCR)、[MinerU](https://github.com/opendatalab/MinerU)、[DocLayout-YOLO](https://github.com/opendatalab/DocLayout-YOLO)、[zotero-figure](https://github.com/MuiseDestiny/zotero-figure)、[IBM Docling (TableFormer)](https://github.com/DS4SD/docling)、[RapidAI TableStructureRec & RapidTable](https://github.com/RapidAI/TableStructureRec)、[pdf-inspector](https://github.com/firecrawl/pdf-inspector)、[PyMuPDF & PyMuPDF4LLM](https://github.com/pymupdf/PyMuPDF4LLM)、[GMFT](https://github.com/conjuncts/gmft)、[img2table](https://github.com/xavctn/img2table)、[pdfplumber](https://github.com/jsvine/pdfplumber)、[Camelot](https://github.com/camelot-dev/camelot)、[IBM PubTabNet (TEDS)](https://github.com/ibm-aur-nlp/PubTabNet)、[OmniDocBench](https://github.com/opendatalab/OmniDocBench)、[RAGFlow DeepDoc](https://github.com/infiniflow/ragflow)、[Playwright](https://github.com/microsoft/playwright-python)、[Scrapling](https://github.com/D4Vinci/Scrapling)、[Crawl4AI](https://github.com/unclecode/crawl4ai)、[Firecrawl](https://github.com/mendableai/firecrawl)、[openpyxl](https://foss.heptapod.net/openpyxl/openpyxl)、[pyzotero](https://github.com/urschrei/pyzotero) 与 [zotero-better-notes](https://github.com/windingwind/zotero-better-notes)。
+[PaddleOCR (PP-StructureV3 / PP-DocLayoutV3 / PaddleOCR-VL)](https://github.com/PaddlePaddle/PaddleOCR)、[MinerU](https://github.com/opendatalab/MinerU)、[DocLayout-YOLO](https://github.com/opendatalab/DocLayout-YOLO)、[zotero-figure](https://github.com/MuiseDestiny/zotero-figure)、[IBM Docling (TableFormer)](https://github.com/DS4SD/docling)、[RapidAI TableStructureRec & RapidTable](https://github.com/RapidAI/TableStructureRec)、[pdf-inspector](https://github.com/firecrawl/pdf-inspector)、[PyMuPDF & PyMuPDF4LLM](https://github.com/pymupdf/PyMuPDF4LLM)、[GMFT](https://github.com/conjuncts/gmft)、[img2table](https://github.com/xavctn/img2table)、[pdfplumber](https://github.com/jsvine/pdfplumber)、[Camelot](https://github.com/camelot-dev/camelot)、[IBM PubTabNet (TEDS)](https://github.com/ibm-aur-nlp/PubTabNet)、[OmniDocBench](https://github.com/opendatalab/OmniDocBench)、[RAGFlow DeepDoc](https://github.com/infiniflow/ragflow)、[Playwright](https://github.com/microsoft/playwright-python)、[Scrapling](https://github.com/D4Vinci/Scrapling)、[Crawl4AI](https://github.com/unclecode/crawl4ai)、[Firecrawl](https://github.com/mendableai/firecrawl)、[openpyxl](https://foss.heptapod.net/openpyxl/openpyxl)、[pyzotero](https://github.com/urschrei/pyzotero)、[zotero-better-notes](https://github.com/windingwind/zotero-better-notes) 与 [scansci-pdf](https://github.com/Rimagination/scansci-pdf)。
 
 ---
 

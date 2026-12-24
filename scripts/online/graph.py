@@ -117,8 +117,31 @@ from .strategies import (
     extract_tables_via_ncbi_pmc,
     get_domain_profile_dir,
     is_springer_nature_target,
+    is_springer_tdm_configured,
     parse_tables_from_html,
 )
+
+
+def _call_springer_tdm(
+    doi,
+    table_idx="all",
+    cancel_event=None,
+    skip_supplementary=False,
+    partial_tables_out=None,
+    meta_out=None,
+):
+    """Invoke extract_tables_via_springer_tdm with graceful fallback for 3-arg monkeypatched stubs."""
+    try:
+        return extract_tables_via_springer_tdm(
+            doi,
+            table_idx,
+            cancel_event=cancel_event,
+            skip_supplementary=skip_supplementary,
+            partial_tables_out=partial_tables_out,
+            meta_out=meta_out,
+        )
+    except TypeError:
+        return extract_tables_via_springer_tdm(doi, table_idx, cancel_event=cancel_event)
 
 try:
     from .negative_cache import is_negatively_cached, record_negative_cache, clear_negative_cache
@@ -397,6 +420,12 @@ class ResolveMetadataNode(ExtractionNode):
             return state, "ArxivHTMLNode"
         elif state.get("is_pmc") and cfg.get("NCBI_PMC_ENABLED", True):
             return state, "NCBIPMCNode"
+        elif (
+            state.get("doi")
+            and is_springer_nature_target(doi=state.get("doi"), url=state.get("url"))
+            and is_springer_tdm_configured(cfg)
+        ):
+            return state, "SpringerTDMNode"
         else:
             return state, "DirectHTTPNode"
 
@@ -407,6 +436,7 @@ class DirectHTTPNode(ExtractionNode):
         super().__init__("DirectHTTPNode", fallback_node)
 
     def execute(self, state):
+        state["_direct_http_tried"] = True
         url = state.get("url")
         doi = state.get("doi")
         table_idx = state.get("table_idx", "all")
@@ -431,7 +461,7 @@ class DirectHTTPNode(ExtractionNode):
         )
         if _is_elsevier:
             return state, "ElsevierXMLNode"
-        if is_springer_nature_target(doi=doi, url=url):
+        if is_springer_nature_target(doi=doi, url=url) and not state.get("_springer_tdm_tried"):
             return state, "SpringerTDMNode"
         return state, self.fallback_node
 
@@ -587,13 +617,21 @@ class SpringerTDMNode(ExtractionNode):
         super().__init__("SpringerTDMNode", fallback_node)
 
     def execute(self, state):
+        state["_springer_tdm_tried"] = True
         doi = state.get("doi")
         table_idx = state.get("table_idx", "all")
         if doi:
-            dfs = extract_tables_via_springer_tdm(doi, table_idx, cancel_event=state.get("cancel_event"))
+            dfs = _call_springer_tdm(
+                doi,
+                table_idx,
+                cancel_event=state.get("cancel_event"),
+                skip_supplementary=bool(state.get("skip_supplementary", False)),
+            )
             if dfs:
                 state["dfs"] = dfs
                 return state, None
+        if not state.get("_direct_http_tried") and state.get("url"):
+            return state, "DirectHTTPNode"
         return state, self.fallback_node
 
 
@@ -1577,8 +1615,38 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
     if not url and not doi:
         return [], history
 
+    # Fast Lane: Springer Nature TDM Full Text API（配置 SPRINGER_API_KEY 后直通 JATS XML，免浏览器、免 HTML 抓取）
+    _is_springer_target = bool(doi and is_springer_nature_target(doi=doi, url=url))
+    _skip_supp = bool(state.get("skip_supplementary", False))
+    if _is_springer_target and not state.get("_springer_tdm_tried") and is_springer_tdm_configured(cfg):
+        state["_springer_tdm_tried"] = True
+        print(f"[Race][SpringerTDM FastLane] 直通 Springer Full Text JATS XML API（无需浏览器）: {doi}")
+        _tdm_partial = []
+        _tdm_meta = {}
+        try:
+            tdm_raw = _call_springer_tdm(
+                doi,
+                table_idx,
+                cancel_event=cancel_event,
+                skip_supplementary=_skip_supp,
+                partial_tables_out=_tdm_partial,
+                meta_out=_tdm_meta,
+            )
+        except Exception as _tdm_err:
+            print(f"[Race][SpringerTDM FastLane] 异常，自动让位给常规渠道: {_tdm_err}")
+            tdm_raw = _tdm_partial
+        tdm_dfs = _filter_exportable_online_dfs(tdm_raw or _tdm_partial)
+        if tdm_dfs:
+            print(f"[Race] 渠道 SpringerTDM (FastLane) 获胜，提取到 {len(tdm_dfs)} 个表格（免浏览器）。")
+            history.append("general-tier1:SpringerTDM")
+            return tdm_dfs, history
+        if cancelled() or budget_exhausted():
+            return [], history
+
     # Tier-1: 纯 HTTP / API 渠道并发竞速
     tier1 = []
+    tier1_done = threading.Event()
+    tier1_cancel = tier1_done if cancel_event is None else _CompositeCancelEvent(cancel_event, tier1_done)
     arxiv_enabled = cfg.get("ARXIV_HTML_ENABLED", True)
     pmc_enabled = cfg.get("NCBI_PMC_ENABLED", True)
 
@@ -1592,12 +1660,12 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
         def _direct_then_impersonated():
             direct_meta = {}
             try:
-                res = extract_tables_via_direct_http(url, table_idx, cancel_event=cancel_event, doi=doi, meta_out=direct_meta)
+                res = extract_tables_via_direct_http(url, table_idx, cancel_event=tier1_cancel, doi=doi, meta_out=direct_meta)
             except TypeError:
-                res = extract_tables_via_direct_http(url, table_idx, cancel_event=cancel_event, doi=doi)
+                res = extract_tables_via_direct_http(url, table_idx, cancel_event=tier1_cancel, doi=doi)
             if res:
                 return res
-            if cancelled():
+            if tier1_cancel.is_set() or cancelled():
                 return []
             if direct_meta.get("was_dead_http"):
                 print("[Race] DirectHTTP 返回 HTTP 404/410 死链，跳过 ImpersonatedHTTP 重试。")
@@ -1612,28 +1680,48 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
                         f"[Race] DirectHTTP 已命中负缓存 ({hit.get('target_key')}, {hit.get('reason')})，跳过 ImpersonatedHTTP 重试。"
                     )
                     return []
-            return _impersonated(config=cfg)
+            return _fetch_tables_via_impersonated_http(
+                url,
+                table_idx=table_idx,
+                doi=doi,
+                cancel_event=tier1_cancel,
+                config=cfg,
+                log_prefix="[Race][ImpersonatedHTTP]",
+            )
 
         tier1.append(("DirectHTTP", _direct_then_impersonated))
     _is_els_target = bool(_is_elsevier())
     if _is_els_target:
         tier1.append(("ElsevierXML", _elsevier_xml))
-    if doi and is_springer_nature_target(doi=doi, url=url):
-        tier1.append(("SpringerTDM", lambda: extract_tables_via_springer_tdm(doi, table_idx, cancel_event=cancel_event)))
+    if _is_springer_target and not state.get("_springer_tdm_tried"):
+        tier1.append((
+            "SpringerTDM",
+            lambda: _call_springer_tdm(
+                doi,
+                table_idx,
+                cancel_event=tier1_cancel,
+                skip_supplementary=_skip_supp,
+            ),
+        ))
     if doi:
         state["_unpaywall_tried"] = True
-        tier1.append(("Unpaywall", lambda: extract_tables_via_unpaywall(doi, table_idx, cancel_event=cancel_event)))
+        tier1.append(("Unpaywall", lambda: extract_tables_via_unpaywall(doi, table_idx, cancel_event=tier1_cancel)))
     # For Elsevier targets, ElsevierXML is uniquely authoritative (includes mmc* supplementary attachments),
     # so NCBIPMC/Unpaywall should not preempt ElsevierXML mid-download of supplementary PDF/Excel tables.
     _tier1_auth = {"ElsevierXML"} if _is_els_target else {"ArxivHTML", "NCBIPMC", "ElsevierXML", "SpringerTDM"}
     _tier1_grace = 20.0 if _is_els_target else 6.0
-    dfs, winner = _race_candidates(
-        tier1,
-        cancel_event,
-        authoritative_names=_tier1_auth,
-        grace_timeout=_tier1_grace,
-        partial_sinks={"ElsevierXML": _els_partial} if _is_els_target else None,
-    )
+    if not _is_els_target and _is_springer_target:
+        _tier1_grace = 12.0
+    try:
+        dfs, winner = _race_candidates(
+            tier1,
+            cancel_event,
+            authoritative_names=_tier1_auth,
+            grace_timeout=_tier1_grace,
+            partial_sinks={"ElsevierXML": _els_partial} if _is_els_target else None,
+        )
+    finally:
+        tier1_done.set()
 
     history.append(f"general-tier1:{winner or 'none'}")
     # 若仅靠非权威 DirectHTTP 在动态出版社页面拿到单个极小表 (可能漏掉折叠/补充表)，继续让浏览器渠道尝试补全
@@ -1726,7 +1814,8 @@ def _race_extract_body(state, cfg, url, doi, title, table_idx, api_key, history,
 
 
 def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None, cnki_strategy="auto",
-                          headed=False, user_data_dir=None, pre_resolved=None, race=True, cancel_event=None):
+                          headed=False, user_data_dir=None, pre_resolved=None, race=True, cancel_event=None,
+                          skip_supplementary=False):
     """
     Attempts to extract tables online by resolving the DOI/URL and querying multiple sources.
     Returns a list of DataFrames if successful, else an empty list.
@@ -1735,6 +1824,7 @@ def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None,
                   包含 url/doi/title/is_cnki 时跳过元数据解析节点，直接竞速。
     race:         True（默认）走分层并行竞速管线；False 回退原有串行 DAG。
     cancel_event: 可选 threading.Event，置位后尽快放弃剩余渠道（外层竞速失败方）。
+    skip_supplementary: True 时跳过补充材料下载（包括 Springer TDM MOESM 附表）。
     """
     state = {
         "pdf_path": pdf_path,
@@ -1745,6 +1835,7 @@ def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None,
         "headed": headed,
         "user_data_dir": user_data_dir,
         "cancel_event": cancel_event,
+        "skip_supplementary": bool(skip_supplementary),
         "dfs": []
     }
 
@@ -1762,6 +1853,12 @@ def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None,
         if pre_resolved.get("item_type"):
             state["item_type"] = pre_resolved.get("item_type")
         _is_partial_meta = bool(pre_resolved.get("_partial_meta"))
+
+    # If pdf_path itself is a Springer/doi.org URL and doi isn't populated yet, extract it cheaply
+    if not state.get("doi") and isinstance(pdf_path, str) and pdf_path.startswith(("http://", "https://")):
+        _pdf_url_doi = _extract_doi_from_url(pdf_path)
+        if _pdf_url_doi:
+            state["doi"] = _pdf_url_doi
 
     if state.get("url"):
         orig_url = state["url"]
@@ -1783,6 +1880,36 @@ def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None,
                     state["is_cnki"] = ("cnki.net" in low_res or "cnki.com.cn" in low_res)
 
     if race:
+        # 0.5 极速直通：当 DOI 已已知且为 Springer Nature 目标且已配置 SPRINGER_API_KEY 时，
+        # 直接走 Springer TDM Full Text API，跳过 doi.org Handle 解析与所有浏览器/HTML 请求（1-2s）
+        cfg_fast = load_config() if callable(load_config) else {}
+        if (
+            state.get("doi")
+            and not state.get("is_cnki")
+            and not (cancel_event is not None and cancel_event.is_set())
+            and is_springer_nature_target(doi=state.get("doi"), url=state.get("url") or (pdf_path if isinstance(pdf_path, str) and pdf_path.startswith(("http://", "https://")) else None))
+            and is_springer_tdm_configured(cfg_fast)
+        ):
+            state["_springer_tdm_tried"] = True
+            print(f"[Race][SpringerTDM FastLane] 已知 Springer DOI ({state['doi']})，跳过 URL 解析与浏览器直取 Full Text JATS XML...")
+            _pre_partial = []
+            try:
+                _pre_raw = _call_springer_tdm(
+                    state["doi"],
+                    table_idx,
+                    cancel_event=cancel_event,
+                    skip_supplementary=bool(skip_supplementary),
+                    partial_tables_out=_pre_partial,
+                )
+            except Exception as _pre_err:
+                print(f"[Race][SpringerTDM FastLane] 异常，回落常规解析管线: {_pre_err}")
+                _pre_raw = _pre_partial
+            _pre_dfs = _filter_exportable_online_dfs(_pre_raw or _pre_partial)
+            if _pre_dfs:
+                print(f"[Race] 渠道 SpringerTDM (FastLane) 获胜，提取到 {len(_pre_dfs)} 个表格（免浏览器）。")
+                print("[Race] 竞速管线结束. History: ['general-tier1:SpringerTDM']")
+                return _pre_dfs, state.get("title")
+
         # 并行竞速管线（url 缺失，或仅从轻量 Zotero 预查拿到 url 但尚未解析出本地 PDF DOI 时，仍进解析节点补全 DOI；节点对已有 doi/url 幂等）
         _need_resolve = (
             not state.get("url")
@@ -1849,6 +1976,12 @@ def extract_tables_online(pdf_path, table_idx="all", db_path=None, api_key=None,
             graph.set_entry_point("ArxivHTMLNode")
         elif state.get("is_pmc") and cfg.get("NCBI_PMC_ENABLED", True):
             graph.set_entry_point("NCBIPMCNode")
+        elif (
+            state.get("doi")
+            and is_springer_nature_target(doi=state.get("doi"), url=state.get("url"))
+            and is_springer_tdm_configured(cfg)
+        ):
+            graph.set_entry_point("SpringerTDMNode")
         else:
             graph.set_entry_point("DirectHTTPNode")
     else:

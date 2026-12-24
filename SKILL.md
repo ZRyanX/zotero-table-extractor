@@ -1,6 +1,6 @@
 ---
 name: zotero-table-extractor
-description: 从 Zotero 选中条目（依赖 ai4paper-zotero MCP 获取物理路径）或指定本地 PDF / 远程 PDF / 期刊网页 / CNKI 中单篇或批量提取结构化科学表格。运行前第一步先为当前电脑（兼容 Windows 与 macOS）安装并校验 BrowserSkill (`bsk`) 依赖，再执行「在线 HTML/XML 分层竞速（arXiv/PMC JATS/Elsevier XOCS/CNKI/CDP 动态端口与 Port Guard/BrowserSkill 兜底/OA 门控 Firecrawl/同伴凭据协同）+ 本地 PDF 主抽取（TurboOCR 无损旋转自愈 + Tagged PDF 结构树 + MinerU CLI/API + 本地数值门禁）+ 9 引擎投票与 IBM TEDS 仲裁 + DocLayout-YOLO/PP-DocLayoutV3 + RapidTable/PaddleOCR-VL-1.6/TeleOCR/Docling 离线兜底 + SMART 语义表头展平 + 跨页续表 4-Way/DP 合并 + LLM 语义等价门禁 + CellRichText 上下标导出 + 可选 PyZotero/Better-Notes 联动」，导出出版级 Excel (.xlsx)。
+description: 从 Zotero 选中条目（依赖 ai4paper-zotero MCP 获取物理路径）或指定本地 PDF / 远程 PDF / 期刊网页 / 裸 DOI / CNKI 中单篇或批量提取结构化科学表格。运行前第一步先为当前电脑（兼容 Windows 与 macOS）安装并校验 BrowserSkill (`bsk`) 依赖，再执行「在线 HTML/XML 分层竞速（Springer Nature TDM JATS XML 免浏览器快车道/arXiv/PMC JATS/Elsevier XOCS/CNKI/CDP 动态端口与 Port Guard/BrowserSkill 兜底/OA 门控 Firecrawl/同伴凭据协同）+ 本地 PDF 主抽取（TurboOCR 无损旋转自愈 + Tagged PDF 结构树 + MinerU CLI/API + 本地数值门禁）+ 9 引擎投票与 IBM TEDS 仲裁 + DocLayout-YOLO/PP-DocLayoutV3 + RapidTable/PaddleOCR-VL-1.6/TeleOCR/Docling 离线兜底 + SMART 语义表头展平 + 跨页续表 4-Way/DP 合并 + LLM 语义等价门禁 + CellRichText 上下标导出 + 可选 PyZotero/Better-Notes 联动」，导出出版级 Excel (.xlsx)。
 ---
 
 # Zotero Table Extractor
@@ -40,6 +40,9 @@ python scripts/browserskill_setup.py install
        │
        ├─ 1. 在线 HTML / XML 分层竞速（默认 race=True，--sequential 可切换串行 DAG）
        │     ├─ Tier-1 (HTTP/API 竞速，权威全文优先礼让窗口):
+       │     │     Springer Nature TDM Fast Lane (api.springernature.com/xmldata/jats，
+       │     │     10.1007 等 Springer/Nature/BMC 前缀配置 SPRINGER_API_KEY 后直通 JATS XML
+       │     │     + MOESM 电子附表，1-2 秒免浏览器、免 HTML 抓取；无权限自动无感让位)
        │     │     arXiv HTML / ar5iv (LaTeXML) · NCBI PMC (JATS XML)
        │     │     Elsevier XOCS XML (X-ELS-APIKey + 可选 X-ELS-InstToken)
        │     │     DirectHTTP → ImpersonatedHTTP (curl_cffi) · Unpaywall (DirectHTTP 优先并跳过 PDF)
@@ -110,6 +113,7 @@ python scripts/browserskill_setup.py install
 | [`arXiv HTML (LaTeXML)`](https://arxiv.org/html/) | 原生网络解析 | arXiv 官方 HTML 与 ar5iv 结构化表格原生抓取，免除 OCR 误差 |
 | [`NCBI PMC (JATS XML)`](https://eutils.ncbi.nlm.nih.gov/) | 原生网络解析 | PubMed Central 开放获取 JATS XML 原生全文字段解析，含完整 colspan/rowspan 与尾注 |
 | `Elsevier XOCS XML` | 原生网络解析 | 通过 `X-ELS-APIKey` 与可选 `X-ELS-InstToken` 直取原生 XML，支撑 PII→DOI 反查 |
+| [`Springer Nature TDM (JATS XML)`](https://dev.springernature.com/) | 原生免浏览器快车道 | 配置 `SPRINGER_API_KEY`（或自动继承 `~/.scansci-pdf/config.json`）后，`10.1007` 等 Springer/Nature/BMC 论文直通 Full Text JATS XML API（1-2 秒免浏览器）并自动抓取 MOESM 附表；支持 `setup_paths.py --check-springer` 闭源机构权限探测 |
 | `CDP 动态端口与 Port Guard` | 在线反风控 | 扫描 Chromium `DevToolsActivePort` 内存复用校园网认证，拦截 localhost 端口探测并实施 6 槽位并发控制 |
 | [`pdf-inspector`](https://github.com/firecrawl/pdf-inspector) | 外部库调用 | Rust 库，PDF 分类 (~5-10ms) + Tagged 结构树解析 + Markdown 表格定位与提取 |
 | [`PyMuPDF4LLM`](https://github.com/pymupdf/PyMuPDF4LLM) | 外部库调用 | Artifex 出品，原生将 PDF 转化为 LLM-ready Markdown 表格，9 引擎投票候选方 |
@@ -244,8 +248,9 @@ zotero-table-extractor/
 # 基础用法：提取指定 PDF 并保存到输出目录
 python scripts/extract_zotero_table.py --pdf /path/to/paper.pdf --output /path/to/output_dir
 
-# 通过在线论文 URL 或 DOI 链接提取，并指定单文件多 Sheet 与 LLM 语义修复
+# 通过在线论文 URL、DOI 链接或裸 DOI 直接提取（10.1007 等 Springer 论文配置 Key 后直通 TDM JATS XML 免浏览器）
 python scripts/extract_zotero_table.py --pdf https://doi.org/10.1016/j.precamres.2021.106450 --output /path/to/tables.xlsx --single-file --enable-llm
+python scripts/extract_zotero_table.py --pdf 10.1007/s00126-020-00994-x --output /path/to/output_dir
 
 # 仅走本地 PDF 提取，跳过出版社网页抓取
 python scripts/extract_zotero_table.py --pdf /path/to/paper.pdf --output /path/to/output_dir --pdf-only
@@ -259,7 +264,7 @@ python scripts/extract_zotero_table.py --pdf /path/to/pdfs_dir --output /path/to
 
 | 参数 | 类型 | 默认值 | 作用说明 |
 | :--- | :--- | :--- | :--- |
-| `--pdf` | 字符串 | 必须 | 待提取 PDF 文件路径、PDF 目录、远程 `http(s)://` URL 或 `.txt` 路径清单 |
+| `--pdf` | 字符串 | 必须 | 待提取 PDF 文件路径、PDF 目录、远程 `http(s)://` URL、裸 DOI（如 `10.1007/...`）或 `.txt` 路径/DOI 清单 |
 | `--output` | 字符串 | 必须 | 导出结果目录路径；当路径以 `.xlsx` 结尾或启用 `--single-file` 时写入单文件 |
 | `--doi` | 字符串 | `None` | 预解析文献 DOI（用于在线 HTML/XML 直取优先调度与补全） |
 | `--url` | 字符串 | `None` | 预解析论文网页 URL |
@@ -268,6 +273,7 @@ python scripts/extract_zotero_table.py --pdf /path/to/pdfs_dir --output /path/to
 | `--table-idx` | 字符串 | `"all"` | 提取指定索引表格：`"all"`、`"first"` 或 0-based 整数序号 |
 | `--db-path` | 字符串 | `None` | 可选 `zotero.sqlite` 数据库路径 |
 | `--firecrawl-key` | 字符串 | `None` | 可选覆盖 Firecrawl API Key |
+| `--springer-key` | 字符串 | `None` | 可选覆盖 Springer Nature Full Text (TDM) API Key |
 | `--online-only` | 标志 | `False` | 仅抓取在线 HTML/XML 表格，不执行本地 PDF 提取回退 |
 | `--pdf-only` | 标志 | `False` | 跳过出版社网页抓取，直接进入 PDF 提取流程（MinerU/OCR 仍可能调用云端服务） |
 | `--skip-supplementary` | 标志 | `False` | 跳过 Supplementary Material / 附录表格 |
@@ -326,12 +332,19 @@ python setup_paths.py
 python setup_paths.py --auto
 python setup_paths.py --show
 python setup_paths.py --download-models
+
+# Springer Nature TDM 免浏览器通道配置与机构订阅权限探测（10.1007 等 Springer 论文 1-2s 直取 JATS XML）
+python setup_paths.py --springer-setup
+python setup_paths.py --springer-setup --springer-key "你的APIKey"
+python setup_paths.py --check-springer [--json]
 ```
 
 | 参数 | 作用说明 |
 | :--- | :--- |
 | `--auto` | 非交互式一键探测并保存推荐路径 |
-| `--show` / `--status` | 查看当前各项路径配置与文件存在性状态 |
+| `--show` / `--status` | 查看当前各项路径配置、Springer TDM 密钥来源与文件存在性状态 |
+| `--check-springer` / `--test-springer` | 使用已知闭源 `10.1007` 文章探测 `SPRINGER_API_KEY` 机构全文 TDM 权限（`entitled` / `not_entitled` / `invalid_key` / `no_key`），支持 `--json` |
+| `--springer-setup` | 引导配置 Springer TDM API Key；配合 `--springer-key <KEY>` 一键保存并验证权限 |
 | `--reset` | 预备份后将 `config.json` 重置为 `config.example.json` 模板 |
 | `--download-models` | 校验并自动下载缺失的 `doclayout_yolo_docstructbench_imgsz1280_2501.onnx` 与 `doc_ori.onnx` |
 | `--update` / `--check-update` / `--rollback` / `--list-backups` | 代理调用技能在线安全更新与配置快照回滚能力 |
@@ -372,7 +385,7 @@ python scripts/login.py crawl4ai    # Crawl4AI 免检测登录与 Cookie 导出
 
 ## 配置项（`config.json`）
 
-`config.json` 支持环境变量覆盖（如 `FIRECRAWL_API_KEY`、`ELSEVIER_API_KEY`、`ELSEVIER_INSTTOKEN`、`IS_CAMPUS_NETWORK`、`UNPAYWALL_EMAIL`、`CROSSREF_EMAIL`、`OPENALEX_API_KEY`、`CORE_API_KEY`、`PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`、`MINERU_TOKEN`、`MINERU_API_KEY`、`MINERU_API_BASE`、`MINERU_USE_CLI`、`MINERU_CLI_PATH`、`MINERU_MODEL`、`MINERU_AGENT_BACKEND`、`MINERU_POLL_TIMEOUT`、`TELEOCR_API_BASE`、`TELEOCR_MODEL`、`TELEOCR_API_KEY`、`OCR_ENGINE`、`DOCLAYOUT_ENGINE`、`MINERU_TABLE_MERGE_ENABLE`、`OPENAI_API_KEY` / `LLM_API_KEY`、`OPENAI_API_BASE` / `LLM_API_BASE`、`LLM_MODEL`、`LLM_TABLE_REASONER_ENABLED`、`ZOTERO_SYNC_ENABLED` 等），并在主配置留空时自动探测同生态同伴工具（`~/.scansci-pdf/config.json`、`~/.journal_supp_downloader_profile/config.json`、`journal-supp-downloader/.env`）的脱敏学术凭据（可通过 `ZTE_DISABLE_COMPANION_CREDS=1` 关闭）。
+`config.json` 支持环境变量覆盖（如 `FIRECRAWL_API_KEY`、`ELSEVIER_API_KEY`、`ELSEVIER_INSTTOKEN`、`SPRINGER_API_KEY` / `SPRINGER_NATURE_API_KEY`、`SPRINGER_TDM_ENABLED`、`NETWORK_PROXY` / `SCANSCI_PDF_PROXY`、`IS_CAMPUS_NETWORK`、`UNPAYWALL_EMAIL`、`CROSSREF_EMAIL`、`OPENALEX_API_KEY`、`CORE_API_KEY`、`PADDLEOCR_ACCESS_TOKEN` / `PADDLEOCR_MCP_AISTUDIO_ACCESS_TOKEN`、`MINERU_TOKEN`、`MINERU_API_KEY`、`MINERU_API_BASE`、`MINERU_USE_CLI`、`MINERU_CLI_PATH`、`MINERU_MODEL`、`MINERU_AGENT_BACKEND`、`MINERU_POLL_TIMEOUT`、`TELEOCR_API_BASE`、`TELEOCR_MODEL`、`TELEOCR_API_KEY`、`OCR_ENGINE`、`DOCLAYOUT_ENGINE`、`MINERU_TABLE_MERGE_ENABLE`、`OPENAI_API_KEY` / `LLM_API_KEY`、`OPENAI_API_BASE` / `LLM_API_BASE`、`LLM_MODEL`、`LLM_TABLE_REASONER_ENABLED`、`ZOTERO_SYNC_ENABLED` 等），并在主配置留空时自动探测同生态同伴工具（`~/.scansci-pdf/config.json`、`~/.journal_supp_downloader_profile/config.json`、`journal-supp-downloader/.env`）的脱敏学术凭据（可通过 `ZTE_DISABLE_COMPANION_CREDS=1` 关闭）。
 
 | 配置 Key | 类型 | 默认值 / 示例 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -383,6 +396,9 @@ python scripts/login.py crawl4ai    # Crawl4AI 免检测登录与 Cookie 导出
 | `SUPP_DOWNLOADER_SCRIPT` | string | `""` | 可选外部附表下载脚本路径 (`journal_downloader.py`) |
 | `ELSEVIER_API_KEY` | string | `""` | Elsevier 机构官方 API Key (`X-ELS-APIKey`) |
 | `ELSEVIER_INSTTOKEN` | string | `""` | Elsevier 机构通行证 Token (`X-ELS-InstToken`) |
+| `SPRINGER_API_KEY` | string | `""` | Springer Nature Full Text (TDM) API Key（在 `dev.springernature.com` 免费注册并以 ORCID/机构邮箱关联机构，支持普通 key 与 `key/metric`；自动复用 `~/.scansci-pdf/config.json`） |
+| `SPRINGER_TDM_ENABLED` | boolean | `true` | 是否对 `10.1007` 等 Springer Nature 论文启用免浏览器 TDM JATS XML 快车道（含 MOESM 附表直取） |
+| `NETWORK_PROXY` | string | `""` | 显式 HTTP/SOCKS 代理地址（Springer TDM 默认忽略全局 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量以保护校园网 IP，仅遵循此键或 `SCANSCI_PDF_PROXY`） |
 | `IS_CAMPUS_NETWORK` | boolean | `false` | 显式标记当前处于高校/机构校园网授权环境 |
 | `UNPAYWALL_EMAIL` | string | `""` | Unpaywall API Polite Pool 联系邮箱 |
 | `CROSSREF_EMAIL` | string | `""` | Crossref API Polite Pool 联系邮箱 |

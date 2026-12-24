@@ -215,10 +215,14 @@ def _load_companion_academic_credentials():
 
     merged = {}
     home = os.path.expanduser("~")
-    json_candidates = [
+    scansci_data_dir = (os.getenv("SCANSCI_PDF_DATA_DIR") or "").strip()
+    json_candidates = []
+    if scansci_data_dir:
+        json_candidates.append(os.path.join(os.path.expanduser(scansci_data_dir), "config.json"))
+    json_candidates.extend([
         os.path.join(home, ".scansci-pdf", "config.json"),
         os.path.join(home, ".journal_supp_downloader_profile", "config.json"),
-    ]
+    ])
     roots = _discover_companion_downloader_roots()
     for root in roots:
         json_candidates.append(os.path.join(root, "config.json"))
@@ -469,6 +473,18 @@ def load_config():
     if not data.get("CARSI_IDP") and os.getenv("CARSI_IDP_NAME"):
         data["CARSI_IDP"] = os.getenv("CARSI_IDP_NAME").strip()
 
+    # 兼容 Springer Nature / scansci-pdf 常见环境变量别名
+    if not str(data.get("SPRINGER_API_KEY") or "").strip():
+        for _sp_env in ("SPRINGER_NATURE_API_KEY", "SPRINGER_TDM_API_KEY"):
+            _sv = (os.getenv(_sp_env) or "").strip()
+            if _sv:
+                data["SPRINGER_API_KEY"] = _sv
+                break
+    if not str(data.get("NETWORK_PROXY") or "").strip():
+        _sc_proxy = (os.getenv("SCANSCI_PDF_PROXY") or "").strip()
+        if _sc_proxy:
+            data["NETWORK_PROXY"] = _sc_proxy
+
     # 兼容 opendatalab/MinerU-Popo 官方 POPO_* 环境变量别名
     for _popo_cfg_k, _popo_env_k in (
         ("MINERU_POPO_BACKEND", "POPO_INFERENCE_BACKEND"),
@@ -515,14 +531,86 @@ def is_carsi_configured(config=None) -> bool:
 
 
 def get_requests_proxies(config=None):
-    """返回 requests 兼容的 proxies 字典（仅当显式配置了 NETWORK_PROXY 时），否则返回 None。"""
+    """返回 requests 兼容的 proxies 字典（仅当显式配置了 NETWORK_PROXY / SCANSCI_PDF_PROXY 时），否则返回 None。"""
     cfg = config if isinstance(config, dict) else load_config()
-    proxy = str(cfg.get("NETWORK_PROXY") or os.getenv("NETWORK_PROXY") or "").strip()
+    proxy = str(
+        cfg.get("NETWORK_PROXY")
+        or os.getenv("NETWORK_PROXY")
+        or os.getenv("SCANSCI_PDF_PROXY")
+        or ""
+    ).strip()
     if not proxy:
         return None
     if "://" not in proxy:
         proxy = f"http://{proxy}"
     return {"http": proxy, "https": proxy}
+
+
+def resolve_springer_api_key_info(config=None):
+    """
+    安全解析 SPRINGER_API_KEY 的配置状态与来源（不暴露明文密钥）。
+    返回: {"configured": bool, "enabled": bool, "source": str, "preview": str}
+    """
+    cfg = config if isinstance(config, dict) else load_config()
+    enabled = _parse_bool_flag(cfg.get("SPRINGER_TDM_ENABLED", True))
+
+    def _is_real_key(val):
+        s = str(val or "").strip()
+        if not s:
+            return False
+        low = s.lower()
+        return not (low.startswith("your-") or low in ("changeme", "placeholder", "none", "null"))
+
+    def _mask(val):
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        if len(s) > 10:
+            return f"{s[:4]}...{s[-4:]}"
+        return "***"
+
+    # 1. Environment variables take highest priority
+    for env_name in ("SPRINGER_API_KEY", "SPRINGER_NATURE_API_KEY", "SPRINGER_TDM_API_KEY"):
+        ev = (os.getenv(env_name) or "").strip()
+        if _is_real_key(ev):
+            return {"configured": True, "enabled": enabled, "source": f"env:{env_name}", "preview": _mask(ev)}
+
+    # 2. Local config.json
+    cfg_path = get_config_path()
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8-sig") as fh:
+                raw_cfg = json.load(fh)
+            if isinstance(raw_cfg, dict) and _is_real_key(raw_cfg.get("SPRINGER_API_KEY")):
+                return {
+                    "configured": True,
+                    "enabled": enabled,
+                    "source": "config.json",
+                    "preview": _mask(raw_cfg.get("SPRINGER_API_KEY")),
+                }
+        except Exception:
+            pass
+
+    # 3. Companion credentials (~/.scansci-pdf/config.json, etc.)
+    companion = _load_companion_academic_credentials()
+    if _is_real_key(companion.get("SPRINGER_API_KEY")):
+        return {
+            "configured": True,
+            "enabled": enabled,
+            "source": "companion(~/.scansci-pdf/config.json)",
+            "preview": _mask(companion.get("SPRINGER_API_KEY")),
+        }
+
+    # 4. Fallback to passed-in config dict (e.g. unit tests passing explicit dict)
+    if _is_real_key(cfg.get("SPRINGER_API_KEY")):
+        return {
+            "configured": True,
+            "enabled": enabled,
+            "source": "config",
+            "preview": _mask(cfg.get("SPRINGER_API_KEY")),
+        }
+
+    return {"configured": False, "enabled": enabled, "source": "", "preview": ""}
 
 
 def build_elsevier_headers(config=None, accept="application/json"):

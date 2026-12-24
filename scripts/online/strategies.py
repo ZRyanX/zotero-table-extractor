@@ -2709,6 +2709,16 @@ def _parse_jats_xml_tables(xml_content, table_idx="all", source="ncbi_pmc_jats",
             return tables_found
 
 
+SPRINGER_TDM_URL = "https://api.springernature.com/xmldata/jats"
+
+# Known paywalled Springer article (Math. Ann., verified closed via OpenAlex;
+# referenced from Rimagination/scansci-pdf) used to probe whether an API key
+# carries institutional subscription full-text TDM entitlement.
+SPRINGER_ENTITLEMENT_PROBE_DOI = "10.1007/s00208-025-03286-4"
+
+_SPRINGER_TDM_LOCK = threading.Lock()
+_SPRINGER_TDM_INVALID_KEYS = set()  # SHA-256 digests of keys rejected with HTTP 401 in this process
+
 _SPRINGER_NATURE_DOI_PREFIXES = (
     "10.1007/",
     "10.1186/",
@@ -2735,13 +2745,106 @@ _SPRINGER_NATURE_DOMAINS = (
 )
 
 
+def _normalize_springer_doi(doi) -> str:
+    """Normalize DOI string by stripping 'doi:' and doi.org URL prefixes."""
+    if not doi:
+        return ""
+    clean = str(doi).strip()
+    if clean.lower().startswith("doi:"):
+        clean = clean[4:].strip()
+    clean = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", clean, flags=re.IGNORECASE).strip()
+    return clean.rstrip(".,;:/")
+
+
+def _is_valid_springer_key_value(key) -> bool:
+    s = str(key or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    return not (low.startswith("your-") or low in ("changeme", "placeholder", "none", "null"))
+
+
+def _resolve_springer_api_key(api_key=None, config=None) -> str:
+    cfg = config if isinstance(config, dict) else (load_config() if callable(load_config) else {})
+    for cand in (
+        api_key,
+        cfg.get("SPRINGER_API_KEY") if isinstance(cfg, dict) else None,
+        os.environ.get("SPRINGER_API_KEY"),
+        os.environ.get("SPRINGER_NATURE_API_KEY"),
+        os.environ.get("SPRINGER_TDM_API_KEY"),
+    ):
+        if _is_valid_springer_key_value(cand):
+            return str(cand).strip()
+    return ""
+
+
+def _springer_key_fingerprint(key: str) -> str:
+    import hashlib
+    return hashlib.sha256(str(key).encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    out = str(text or "")
+    if not secret:
+        return out
+    for variant in (
+        secret,
+        urllib.parse.quote(secret, safe=""),
+        urllib.parse.quote(secret, safe="/"),
+    ):
+        if variant:
+            out = out.replace(variant, "***")
+    return out
+
+
+def reset_springer_tdm_state() -> None:
+    """Clear in-process Springer TDM circuit breaker state (e.g., after key update or in tests)."""
+    with _SPRINGER_TDM_LOCK:
+        _SPRINGER_TDM_INVALID_KEYS.clear()
+
+
+def is_springer_tdm_configured(config=None, api_key=None) -> bool:
+    """Return True when Springer TDM is enabled and a usable SPRINGER_API_KEY is available."""
+    if _is_valid_springer_key_value(api_key):
+        cfg = config if isinstance(config, dict) else (load_config() if callable(load_config) else {})
+        enabled_raw = cfg.get("SPRINGER_TDM_ENABLED", True) if isinstance(cfg, dict) else True
+        enabled = (
+            enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+            if isinstance(enabled_raw, str)
+            else bool(enabled_raw)
+        )
+        return enabled
+
+    if isinstance(config, dict):
+        cfg = config
+        enabled_raw = cfg.get("SPRINGER_TDM_ENABLED", True)
+        enabled = (
+            enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+            if isinstance(enabled_raw, str)
+            else bool(enabled_raw)
+        )
+        if not enabled:
+            return False
+        # load_config() already merges env & companion keys into cfg["SPRINGER_API_KEY"];
+        # respect explicit dict passed by callers/tests without leaking ambient host env.
+        return _is_valid_springer_key_value(cfg.get("SPRINGER_API_KEY"))
+
+    cfg = load_config() if callable(load_config) else {}
+    enabled_raw = cfg.get("SPRINGER_TDM_ENABLED", True) if isinstance(cfg, dict) else True
+    enabled = (
+        enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+        if isinstance(enabled_raw, str)
+        else bool(enabled_raw)
+    )
+    if not enabled:
+        return False
+    return bool(_resolve_springer_api_key(api_key=None, config=cfg))
+
+
 def is_springer_nature_target(doi=None, url=None) -> bool:
     """Return True if DOI prefix or publisher URL belongs to Springer Nature / BMC / Palgrave / Nature."""
     if doi:
-        clean = str(doi).strip().lower()
-        if clean.startswith("doi:"):
-            clean = clean[4:].strip()
-        clean = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", clean)
+        clean = _normalize_springer_doi(doi).lower()
         if any(clean.startswith(p) for p in _SPRINGER_NATURE_DOI_PREFIXES):
             return True
     if url:
@@ -2751,79 +2854,433 @@ def is_springer_nature_target(doi=None, url=None) -> bool:
     return False
 
 
-def extract_tables_via_springer_tdm(doi, table_idx="all", api_key=None, cancel_event=None):
+def fetch_springer_tdm_xml(
+    doi,
+    api_key=None,
+    config=None,
+    cancel_event=None,
+    bypass_circuit_breaker=False,
+):
     """
-    通过 Springer Nature TDM JATS XML API 直接提取高保真表格。
-    Endpoint: https://api.springernature.com/xmldata/jats?q=doi:"{doi}"&p=1&s=1&api_key={key}
-    支持 Springer / BMC / Nature / Kluwer / Palgrave / EPJ 等前缀（10.1007, 10.1186, 10.1038, 10.1023, 10.1057, 10.1140 等）。
+    通过 Springer Nature Full Text API (TDM) 拉取单篇 DOI 的 JATS XML 全文（无需浏览器）。
+
+    参考 Rimagination/scansci-pdf 的 Springer TDM 车道设计：
+    - Endpoint: https://api.springernature.com/xmldata/jats?q=doi:"{doi}"&p=1&s=1&api_key={key}
+      (兼容普通 key 与 premium "key/metric" 形式)
+    - 代理策略：显式配置 NETWORK_PROXY 时走该代理；否则忽略环境 HTTP_PROXY/HTTPS_PROXY，
+      避免终端全局代理破坏校园网出口 IP 识别。
+    - 明确区分状态码与软降级：
+      - "ok": 返回完整 JATS XML（含 <body> 或 <table-wrap>/<table>）
+      - "no_key" / "disabled" / "cancelled"
+      - "invalid_key": HTTP 401（触发进程内同密钥熔断，提示前往 dev.springernature.com 重新生成）
+      - "not_entitled": HTTP 403 或 HTTP 200 仅返 <response> 元数据壳而无 <body>
+        （不写入跨进程负缓存，OA 文献仍可继续命中，无权限文献静默让位给其他源）
+      - "not_found": HTTP 404 或非预期空响应
+      - "rate_limited": HTTP 429（按 Retry-After 有界退避重试一次，持续限流写入短期负缓存）
+      - "error:...": 网络或非 200 HTTP 异常（严格脱敏密钥）
+
+    返回: (xml_text_or_None, status_str)
     """
-    if not doi or (cancel_event is not None and cancel_event.is_set()):
-        return []
+    if not doi:
+        return None, "not_found"
+    if cancel_event is not None and cancel_event.is_set():
+        return None, "cancelled"
 
-    cfg = load_config() if callable(load_config) else {}
-    if not cfg.get("SPRINGER_TDM_ENABLED", True):
-        return []
+    cfg = config if isinstance(config, dict) else (load_config() if callable(load_config) else {})
+    enabled_raw = cfg.get("SPRINGER_TDM_ENABLED", True) if isinstance(cfg, dict) else True
+    enabled = (
+        enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+        if isinstance(enabled_raw, str)
+        else bool(enabled_raw)
+    )
+    if not enabled and not bypass_circuit_breaker:
+        return None, "disabled"
 
-    key = str(api_key or cfg.get("SPRINGER_API_KEY") or os.environ.get("SPRINGER_API_KEY") or "").strip()
+    key = _resolve_springer_api_key(api_key=api_key, config=cfg)
     if not key:
-        return []
+        return None, "no_key"
 
-    clean_doi = str(doi).strip()
-    if clean_doi.lower().startswith("doi:"):
-        clean_doi = clean_doi[4:].strip()
-    clean_doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", clean_doi, flags=re.IGNORECASE).strip()
+    clean_doi = _normalize_springer_doi(doi)
     if not clean_doi:
-        return []
+        return None, "not_found"
+
+    key_fp = _springer_key_fingerprint(key)
+    if not bypass_circuit_breaker:
+        with _SPRINGER_TDM_LOCK:
+            if key_fp in _SPRINGER_TDM_INVALID_KEYS:
+                print(
+                    "[Springer TDM JATS] 当前 SPRINGER_API_KEY 已被 API 拒绝 (HTTP 401)，跳过重复请求；"
+                    "请检查密钥或前往 https://dev.springernature.com/ 重新生成。"
+                )
+                return None, "invalid_key"
+
+    try:
+        from .negative_cache import is_negatively_cached, record_negative_cache, clear_negative_cache
+    except Exception:
+        is_negatively_cached = None
+        record_negative_cache = None
+        clear_negative_cache = None
+
+    if not bypass_circuit_breaker and is_negatively_cached:
+        hit = is_negatively_cached("springer_tdm", url=SPRINGER_TDM_URL, doi=clean_doi, config=cfg)
+        if hit:
+            neg_reason = hit.get("reason") if isinstance(hit, dict) else str(hit)
+            print(f"[Springer TDM JATS] 命中短期限流熔断缓存 ({neg_reason})，跳过请求: {clean_doi}")
+            return None, "rate_limited"
 
     proxies = get_requests_proxies(cfg)
     query_val = urllib.parse.quote(f'doi:"{clean_doi}"', safe=':"/')
     api_url = (
-        f"https://api.springernature.com/xmldata/jats"
+        f"{SPRINGER_TDM_URL}"
         f"?q={query_val}&p=1&s=1&api_key={urllib.parse.quote(key, safe='')}"
     )
     headers = {
         "Accept": "application/xml, text/xml",
-        "User-Agent": "zotero-table-extractor/1.6.0",
+        "User-Agent": "zotero-table-extractor/1.15.0",
     }
-    req_kwargs = {"headers": headers, "timeout": 20}
-    if proxies:
-        req_kwargs["proxies"] = proxies
+    req_kwargs = {
+        "headers": headers,
+        "timeout": (10, 45),
+        # Explicitly bypass ambient HTTP_PROXY/HTTPS_PROXY when NETWORK_PROXY is unset so
+        # institutional IP recognition is not broken by a local terminal proxy.
+        "proxies": proxies if proxies else {"http": None, "https": None},
+    }
 
     print(f"[Springer TDM JATS] 正在获取 JATS XML: {clean_doi}")
     try:
         for attempt in range(2):
             if cancel_event is not None and cancel_event.is_set():
-                return []
+                return None, "cancelled"
             resp = requests.get(api_url, **req_kwargs)
-            if resp.status_code == 429 and attempt == 0:
-                hdrs = getattr(resp, "headers", None) or {}
-                retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
-                try:
-                    wait_s = min(max(1.0, float(retry_after)), 20.0) if retry_after else 3.0
-                except (TypeError, ValueError):
-                    wait_s = 3.0
-                print(f"[Springer TDM JATS] 触发 429 限流，{wait_s:.1f}s 后重试一次...")
-                if cancel_event is not None:
-                    if cancel_event.wait(wait_s):
-                        return []
-                else:
-                    time.sleep(wait_s)
-                continue
-            if resp.status_code == 200 and resp.text:
-                low_xml = resp.text.lower()
-                if "table-wrap" in low_xml or "<table" in low_xml or ":table" in low_xml:
-                    return _parse_jats_xml_tables(
-                        resp.text,
-                        table_idx=table_idx,
-                        source="springer_tdm_jats",
-                        log_prefix="[Springer TDM JATS]",
+            status_code = getattr(resp, "status_code", 0)
+            if status_code == 429:
+                if attempt == 0:
+                    hdrs = getattr(resp, "headers", None) or {}
+                    retry_after = hdrs.get("Retry-After") or hdrs.get("retry-after")
+                    try:
+                        wait_s = min(max(1.0, float(retry_after)), 20.0) if retry_after else 3.0
+                    except (TypeError, ValueError):
+                        wait_s = 3.0
+                    print(f"[Springer TDM JATS] 触发 429 限流，{wait_s:.1f}s 后重试一次...")
+                    if cancel_event is not None:
+                        if cancel_event.wait(wait_s):
+                            return None, "cancelled"
+                    else:
+                        time.sleep(wait_s)
+                    continue
+                if record_negative_cache:
+                    record_negative_cache(
+                        "springer_tdm",
+                        url=SPRINGER_TDM_URL,
+                        doi=clean_doi,
+                        status_code=429,
+                        config=cfg,
                     )
-            print(f"[Springer TDM JATS] 获取失败或无正文表格: HTTP {resp.status_code}")
-            break
+                print(f"[Springer TDM JATS] 持续触发 HTTP 429 限流，启用短期熔断: {clean_doi}")
+                return None, "rate_limited"
+
+            if status_code == 401:
+                with _SPRINGER_TDM_LOCK:
+                    _SPRINGER_TDM_INVALID_KEYS.add(key_fp)
+                print(
+                    "[Springer TDM JATS] API Key 鉴权失败 (HTTP 401)：请检查 SPRINGER_API_KEY "
+                    "或前往 https://dev.springernature.com/ 重新创建 Full Text API Key。"
+                )
+                return None, "invalid_key"
+
+            if status_code == 403:
+                print(
+                    f"[Springer TDM JATS] 无该文献全文 TDM 权限 (HTTP 403): {clean_doi} "
+                    "（需在 dev.springernature.com 通过机构邮箱或 ORCID 关联具备 Springer TDM 订阅的机构；"
+                    "OA 权限 Key 仅覆盖开放获取文献，将自动让位给其他渠道）。"
+                )
+                return None, "not_entitled"
+
+            if status_code == 404:
+                print(f"[Springer TDM JATS] API 未收录该 DOI (HTTP 404): {clean_doi}")
+                return None, "not_found"
+
+            if status_code != 200:
+                print(f"[Springer TDM JATS] 获取失败: HTTP {status_code}")
+                return None, f"error:http_{status_code}"
+
+            xml = getattr(resp, "text", "") or ""
+            low_xml = xml.lower()
+            has_fulltext = (
+                "<body" in low_xml
+                or ":body" in low_xml
+                or "table-wrap" in low_xml
+                or "<table" in low_xml
+                or ":table" in low_xml
+            )
+            if has_fulltext:
+                if clear_negative_cache:
+                    clear_negative_cache("springer_tdm", url=SPRINGER_TDM_URL, doi=clean_doi, config=cfg)
+                return xml, "ok"
+
+            if "<response" in low_xml:
+                print(
+                    f"[Springer TDM JATS] HTTP 200 未返回正文 <body>（缺少机构订阅 TDM 权限或未收录全文）: {clean_doi}，"
+                    "自动让位给其他渠道。"
+                )
+                return None, "not_entitled"
+
+            print(f"[Springer TDM JATS] HTTP 200 响应为空或非 JATS XML: {clean_doi}")
+            return None, "not_found"
     except Exception as e:
-        safe_err = str(e).replace(key, "***").replace(urllib.parse.quote(key, safe=""), "***")
+        safe_err = _redact_secret(str(e), key)
         print(f"[Springer TDM JATS] 获取 JATS XML 异常: {safe_err}")
-    return []
+        return None, f"error:{type(e).__name__}"
+    return None, "error:unknown"
+
+
+def validate_springer_key(api_key=None, config=None) -> Dict[str, Any]:
+    """
+    使用已知闭源订阅文章（Math. Ann. 10.1007/s00208-025-03286-4）探测 SPRINGER_API_KEY
+    是否具备机构订阅全文 TDM 权限。
+
+    参考 Rimagination/scansci-pdf 的 validate_springer_key：
+    返回 {"status": str, "entitled": bool, "probe_doi": str, "tdm_enabled": bool, "detail": str}
+    status 取值: no_key / entitled / invalid_key / not_entitled / rate_limited / not_found / error:...
+    """
+    cfg = config if isinstance(config, dict) else (load_config() if callable(load_config) else {})
+    enabled_raw = cfg.get("SPRINGER_TDM_ENABLED", True) if isinstance(cfg, dict) else True
+    tdm_enabled = (
+        enabled_raw.strip().lower() not in ("0", "false", "no", "off")
+        if isinstance(enabled_raw, str)
+        else bool(enabled_raw)
+    )
+    key = _resolve_springer_api_key(api_key=api_key, config=cfg)
+    if not key:
+        return {
+            "status": "no_key",
+            "entitled": False,
+            "probe_doi": SPRINGER_ENTITLEMENT_PROBE_DOI,
+            "tdm_enabled": tdm_enabled,
+            "detail": "SPRINGER_API_KEY is empty (configure in config.json, env SPRINGER_API_KEY, or ~/.scansci-pdf/config.json)",
+        }
+
+    xml, status = fetch_springer_tdm_xml(
+        SPRINGER_ENTITLEMENT_PROBE_DOI,
+        api_key=key,
+        config=cfg,
+        bypass_circuit_breaker=True,
+    )
+    if status == "ok" and xml:
+        return {
+            "status": "entitled",
+            "entitled": True,
+            "probe_doi": SPRINGER_ENTITLEMENT_PROBE_DOI,
+            "tdm_enabled": tdm_enabled,
+            "detail": "subscription full text available (probe DOI returned JATS <body>)",
+        }
+    if status == "invalid_key":
+        return {
+            "status": "invalid_key",
+            "entitled": False,
+            "probe_doi": SPRINGER_ENTITLEMENT_PROBE_DOI,
+            "tdm_enabled": tdm_enabled,
+            "detail": "API rejected the key (HTTP 401); recreate a Full Text API key at https://dev.springernature.com/",
+        }
+    if status == "not_entitled":
+        return {
+            "status": "not_entitled",
+            "entitled": False,
+            "probe_doi": SPRINGER_ENTITLEMENT_PROBE_DOI,
+            "tdm_enabled": tdm_enabled,
+            "detail": (
+                "key accepted but no full text for paywalled probe article — account needs an institutional "
+                "Springer subscription with TDM rights (affiliated via ORCID / campus email); "
+                "OA-only keys still work for OA Springer/BMC/Nature articles"
+            ),
+        }
+    return {
+        "status": status,
+        "entitled": False,
+        "probe_doi": SPRINGER_ENTITLEMENT_PROBE_DOI,
+        "tdm_enabled": tdm_enabled,
+        "detail": f"probe returned status={status}",
+    }
+
+
+def _extract_springer_jats_supplementary_candidates(xml_content: str, doi: str, max_links: int = 6):
+    """
+    从 Springer Nature JATS XML 的 <supplementary-material>/<media>/<ext-link> 元素中
+    提取可下载的表格型电子补充材料 (MOESM .xlsx/.xls/.csv/.tsv/.docx/.zip/.pdf) 候选列表，
+    构造确定性 static-content.springer.com/esm CDN URL（无需打开浏览器）。
+    """
+    if not xml_content or not doi:
+        return []
+    low_xml = xml_content.lower()
+    if "supplementary-material" not in low_xml and "moesm" not in low_xml:
+        return []
+
+    import xml.etree.ElementTree as ET
+    try:
+        root = ET.fromstring(xml_content)
+    except Exception:
+        return []
+
+    clean_doi = _normalize_springer_doi(doi)
+    quoted_doi = urllib.parse.quote(clean_doi, safe="")
+    esm_base = f"https://static-content.springer.com/esm/art%3A{quoted_doi}"
+
+    def _get_href(elem):
+        for k, v in (elem.attrib or {}).items():
+            if k == "href" or k.endswith("}href"):
+                return str(v or "").strip()
+        return ""
+
+    supp_nodes = [
+        el for el in root.iter()
+        if el.tag.split("}")[-1] in ("supplementary-material", "inline-supplementary-material")
+    ]
+    if not supp_nodes:
+        return []
+
+    scored = {}
+    for snode in supp_nodes:
+        hrefs = []
+        direct_href = _get_href(snode)
+        if direct_href:
+            hrefs.append(direct_href)
+        for child in snode.iter():
+            tag_name = child.tag.split("}")[-1]
+            if tag_name in ("media", "ext-link", "uri", "graphic"):
+                ch_href = _get_href(child)
+                if ch_href:
+                    hrefs.append(ch_href)
+
+        for raw_href in hrefs:
+            if not raw_href or raw_href.startswith(("#", "mailto:", "javascript:")):
+                continue
+            if raw_href.startswith(("http://", "https://")):
+                abs_url = raw_href.split("#", 1)[0]
+            elif raw_href.startswith("//"):
+                abs_url = "https:" + raw_href.split("#", 1)[0]
+            else:
+                rel = raw_href.lstrip("/").split("#", 1)[0]
+                if rel.lower().startswith("mediaobjects/"):
+                    abs_url = f"{esm_base}/{rel}"
+                else:
+                    abs_url = f"{esm_base}/MediaObjects/{rel}"
+
+            parsed = urllib.parse.urlparse(abs_url)
+            path_low = (parsed.path or "").lower()
+            if any(path_low.endswith(ext) for ext in _SUPP_IGNORED_EXTS):
+                continue
+            if _SUPP_MAIN_PDF_RE.search(abs_url.lower()):
+                continue
+            if not any(path_low.endswith(ext) for ext in _SUPP_ALLOWED_EXTS):
+                continue
+
+            fname = os.path.basename(urllib.parse.unquote(parsed.path)) or "supplementary"
+            if any(path_low.endswith(e) for e in (".xlsx", ".xls", ".csv", ".tsv")):
+                score = 115
+            elif path_low.endswith(".docx"):
+                score = 105
+            elif path_low.endswith(".zip"):
+                score = 95
+            else:
+                score = 70
+
+            prev = scored.get(abs_url)
+            if prev is None or score > prev["score"]:
+                scored[abs_url] = {
+                    "url": abs_url,
+                    "score": score,
+                    "filename": fname,
+                    "marker": "strong",
+                }
+
+    ranked = sorted(scored.values(), key=lambda x: (-x["score"], x["url"]))
+    return ranked[:max_links]
+
+
+def extract_tables_via_springer_tdm(
+    doi,
+    table_idx="all",
+    api_key=None,
+    cancel_event=None,
+    skip_supplementary=False,
+    partial_tables_out=None,
+    meta_out=None,
+):
+    """
+    通过 Springer Nature TDM JATS XML API 直接提取高保真表格（无需浏览器，1-2s）。
+    Endpoint: https://api.springernature.com/xmldata/jats?q=doi:"{doi}"&p=1&s=1&api_key={key}
+    支持 Springer / BMC / Nature / Kluwer / Palgrave / EPJ 等前缀（10.1007, 10.1186, 10.1038, 10.1023, 10.1057, 10.1140 等）。
+    同时从 JATS XML 的 <supplementary-material> 中发现 MOESM 附表链接并免浏览器直接下载解析。
+    """
+    if not doi or (cancel_event is not None and cancel_event.is_set()):
+        return []
+
+    cfg = load_config() if callable(load_config) else {}
+    clean_doi = _normalize_springer_doi(doi)
+    if not clean_doi:
+        return []
+
+    xml, status = fetch_springer_tdm_xml(
+        clean_doi,
+        api_key=api_key,
+        config=cfg,
+        cancel_event=cancel_event,
+    )
+    if isinstance(meta_out, dict):
+        meta_out["status"] = status
+        meta_out["has_body"] = bool(xml and ("<body" in xml.lower() or ":body" in xml.lower()))
+
+    if status != "ok" or not xml:
+        return []
+
+    low_xml = xml.lower()
+    tables = []
+    if "table-wrap" in low_xml or "<table" in low_xml or ":table" in low_xml:
+        tables = _parse_jats_xml_tables(
+            xml,
+            table_idx=table_idx,
+            source="springer_tdm_jats",
+            log_prefix="[Springer TDM JATS]",
+        )
+    if tables and isinstance(partial_tables_out, list):
+        partial_tables_out.extend(tables)
+
+    if isinstance(meta_out, dict):
+        meta_out["main_tables"] = len(tables)
+
+    # Zero-browser MOESM supplementary table extraction directly from JATS XML metadata
+    if table_idx == "all" and not skip_supplementary and not (cancel_event is not None and cancel_event.is_set()):
+        try:
+            supp_candidates = _extract_springer_jats_supplementary_candidates(xml, clean_doi)
+            if supp_candidates:
+                print(
+                    f"[Springer TDM JATS] 从 JATS XML 中发现 {len(supp_candidates)} 个表格型补充材料 (MOESM)，"
+                    "免浏览器直接下载解析..."
+                )
+                supp_dfs = extract_builtin_supplementary_tables(
+                    f"https://link.springer.com/article/{clean_doi}",
+                    cancel_event=cancel_event,
+                    max_files=len(supp_candidates),
+                    max_timeout=10,
+                    prefetched_candidates=supp_candidates,
+                )
+                if supp_dfs:
+                    for sdf in supp_dfs:
+                        if hasattr(sdf, "attrs"):
+                            sdf.attrs["source"] = "springer_tdm_supplementary"
+                    tables.extend(supp_dfs)
+                    if isinstance(partial_tables_out, list):
+                        partial_tables_out.extend(supp_dfs)
+                    if isinstance(meta_out, dict):
+                        meta_out["supp_tables"] = len(supp_dfs)
+        except Exception as e_supp:
+            print(
+                f"[Springer TDM JATS] MOESM 补充材料直取跳过 ({e_supp})，已保留 {len(tables)} 张正文 JATS 表格。"
+            )
+
+    if not tables:
+        print(f"[Springer TDM JATS] 全文 JATS XML 获取成功但未包含正文或附表数据: {clean_doi}")
+    return tables
 
 
 def extract_tables_via_europepmc_xml(pmcid, table_idx="all", cancel_event=None):
@@ -3346,6 +3803,14 @@ def _extract_doi_from_url(url: str) -> str:
     decoded = urllib.parse.unquote(str(url))
     m = re.search(r"(?<![0-9A-Za-z])(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)", decoded)
     if not m:
+        # Nature portfolio articles deterministically map /articles/<slug> -> 10.1038/<slug>
+        m_nat = re.search(
+            r"nature\.com/articles/([sd]\d{4,6}-\d{3}-\d{4,6}-[0-9a-zA-Z]+)",
+            decoded,
+            re.IGNORECASE,
+        )
+        if m_nat:
+            return f"10.1038/{m_nat.group(1)}"
         return ""
     doi = m.group(1).rstrip(".,;:/")
     doi = re.sub(r"/suppl_file/.*$", "", doi, flags=re.IGNORECASE)
