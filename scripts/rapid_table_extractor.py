@@ -315,11 +315,13 @@ class RapidTableExtractor:
                 from table_postprocess import read_html_preserving_text, should_promote_first_row
             # Preserve explicit headers; infer an all-td header only with evidence.
             dfs = read_html_preserving_text(html_str)
-            for parsed in dfs:
+            for i, parsed in enumerate(dfs):
                 if parsed.attrs.get('header_source') != 'explicit' and should_promote_first_row(parsed):
                     parsed.columns = parsed.iloc[0].tolist()
-                    parsed.drop(parsed.index[0], inplace=True)
-                    parsed.reset_index(drop=True, inplace=True)
+                    # pandas 3.1 deprecates inplace= (PDEP-8, removed in pandas 4);
+                    # assign back into dfs[i] -- rebinding `parsed` alone would
+                    # leave the header row in dfs[0].
+                    dfs[i] = parsed.drop(parsed.index[0]).reset_index(drop=True)
 
             if dfs:
                 df = dfs[0]
