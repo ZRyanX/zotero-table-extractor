@@ -13,7 +13,7 @@
   <a href="#-core-capabilities"><img src="https://img.shields.io/badge/Pipeline-Dual_Track_(Online+PDF)-blue.svg" alt="Pipeline"></a>
   <a href="#2-native-pdf-primary-pipeline-9-engine-consensus--ibm-teds-arbitration"><img src="https://img.shields.io/badge/Consensus-9_Engine_%2B_MinerU_%2B_TEDS-orange.svg" alt="Voting"></a>
   <a href="#3-two-track-rotation-remediation--3-stage-visual-ai-takeover"><img src="https://img.shields.io/badge/Visual_AI-YOLO_%2B_PP--DocLayoutV3_%2B_PaddleOCR--VL_%2B_Docling-purple.svg" alt="Visual AI"></a>
-  <a href="#-requirements--installation"><img src="https://img.shields.io/badge/Python-3.9%2B-brightgreen.svg" alt="Python Version"></a>
+  <a href="#-requirements--installation"><img src="https://img.shields.io/badge/Python-3.11%2B-brightgreen.svg" alt="Python Version"></a>
   <a href="#-requirements--installation"><img src="https://img.shields.io/badge/Platform-macOS_%7C_Linux_%7C_Windows-lightgrey.svg" alt="Platform"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-teal.svg" alt="License"></a>
 </p>
@@ -233,7 +233,7 @@ python scripts/browserskill_setup.py install
 
 ### 1. System Requirements
 - **OS**: macOS (Apple Silicon / Intel), Linux, Windows 10/11
-- **Python**: Python 3.9+ (Python 3.10 or 3.11 recommended)
+- **Python**: Python 3.11+ (Python 3.11 or 3.12 recommended; CI-verified)
 - **Package Manager**: [uv](https://github.com/astral-sh/uv) (recommended) or `pip`
 
 ### 2. Optional System Dependencies

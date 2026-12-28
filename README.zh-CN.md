@@ -13,7 +13,7 @@
   <a href="#-核心能力"><img src="https://img.shields.io/badge/Pipeline-Dual_Track_(Online+PDF)-blue.svg" alt="Pipeline"></a>
   <a href="#2-本地原生-pdf-主抽取9-引擎共识投票与-ibm-teds-仲裁"><img src="https://img.shields.io/badge/Consensus-9_Engine_%2B_MinerU_%2B_TEDS-orange.svg" alt="Voting"></a>
   <a href="#3-双轨无损方向自愈与-3-阶视觉-ai-接管"><img src="https://img.shields.io/badge/Visual_AI-YOLO_%2B_PP--DocLayoutV3_%2B_PaddleOCR--VL_%2B_Docling-purple.svg" alt="Visual AI"></a>
-  <a href="#-环境要求与安装"><img src="https://img.shields.io/badge/Python-3.9%2B-brightgreen.svg" alt="Python Version"></a>
+  <a href="#-环境要求与安装"><img src="https://img.shields.io/badge/Python-3.11%2B-brightgreen.svg" alt="Python Version"></a>
   <a href="#-环境要求与安装"><img src="https://img.shields.io/badge/Platform-macOS_%7C_Linux_%7C_Windows-lightgrey.svg" alt="Platform"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-teal.svg" alt="License"></a>
 </p>
@@ -223,7 +223,7 @@ python scripts/browserskill_setup.py install
 
 ### 1. 基础环境
 - **操作系统**：macOS (Apple Silicon / Intel)、Linux、Windows 10/11
-- **Python 版本**：Python 3.9 及以上（推荐 Python 3.10 或 3.11）
+- **Python 版本**：Python 3.11 及以上（推荐 Python 3.11 或 3.12，CI 已验证）
 - **包管理器**：推荐使用 [uv](https://github.com/astral-sh/uv) 或 `pip`
 
 ### 2. 系统底层依赖（可选）
