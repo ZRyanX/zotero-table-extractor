@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keep the CI actions themselves current; dependabot PRs are tested
+  # by the Tests workflow before merging. pip is intentionally not
+  # listed: requirements use >= floors and CI installs the latest
+  # versions on every run, so upstream breakage surfaces there.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3

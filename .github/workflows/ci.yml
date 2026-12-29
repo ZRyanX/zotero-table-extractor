@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Weekly run even without pushes: CI installs the latest
+  # unbounded dependencies, so an upstream release that breaks
+  # new installs surfaces here instead of at the next push.
+  schedule:
+    - cron: '17 1 * * 1'  # Mondays 09:17 Asia/Shanghai
 
 permissions:
   contents: read

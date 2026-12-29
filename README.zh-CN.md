@@ -16,6 +16,7 @@
   <a href="#-环境要求与安装"><img src="https://img.shields.io/badge/Python-3.11%2B-brightgreen.svg" alt="Python Version"></a>
   <a href="#-环境要求与安装"><img src="https://img.shields.io/badge/Platform-macOS_%7C_Linux_%7C_Windows-lightgrey.svg" alt="Platform"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-teal.svg" alt="License"></a>
+  <a href="https://github.com/ZRyanX/zotero-table-extractor/actions/workflows/ci.yml"><img src="https://github.com/ZRyanX/zotero-table-extractor/actions/workflows/ci.yml/badge.svg" alt="Tests"></a>
 </p>
 
 <p align="center">
