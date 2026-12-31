@@ -214,6 +214,10 @@ class TestAuditOct15Fixes(unittest.TestCase):
 
     def test_issue6_docling_ocr_on_mixed_text_and_image_pages(self):
         """[P2] Docling 覆盖正文可搜索但内嵌栅格图像表格的页面。"""
+        try:
+            import docling  # noqa: F401
+        except ImportError:
+            self.skipTest("docling not installed")
         from docling.document_converter import PdfFormatOption
         from docling.datamodel.base_models import InputFormat
 

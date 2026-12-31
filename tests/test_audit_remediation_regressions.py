@@ -359,7 +359,10 @@ class TestAuditRemediationRegressions(unittest.TestCase):
 
     def test_docling_hf_offline_guard_when_cached_and_restores_state(self):
         """_docling_hf_offline_if_cached sets HF_HUB_OFFLINE when snapshots exist locally and restores it."""
-        import huggingface_hub.constants as hc
+        try:
+            import huggingface_hub.constants as hc
+        except ImportError:
+            self.skipTest("huggingface_hub not installed")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             for repo in (
@@ -822,6 +825,7 @@ class TestAuditRemediationRegressions(unittest.TestCase):
             df_cli_raw = pd.DataFrame(rows[1:], columns=rows[0])
             df_cli_raw.attrs["page_idx"] = 0
             cli_inst = ocr_client.MinerUCLIClient(cli_path=__file__)
+            cli_inst.cli_path = __file__  # Popen is mocked; binary need not be executable
             fake_proc = MagicMock(returncode=0)
             fake_proc.communicate.return_value = ("", "")
             with patch("ocr_client.subprocess.Popen", return_value=fake_proc), \

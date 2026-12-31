@@ -46,6 +46,7 @@ class TestDoclingOfflineFallback(unittest.TestCase):
         """验证 is_docling_available 正确探测 Docling 模块。"""
         self.assertIsInstance(ocr_client.is_docling_available(), bool)
 
+    @unittest.skipUnless(__import__("importlib.util", fromlist=["util"]).find_spec("docling"), "docling not installed")
     @patch("scripts.ocr_client.is_docling_available", return_value=True)
     def test_extract_via_docling_mock(self, mock_avail):
         """测试 extract_via_docling 提取表格并标准化返回结构。"""

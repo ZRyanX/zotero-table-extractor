@@ -308,7 +308,8 @@ class TestMacosParityFixes(unittest.TestCase):
             fake_cli.extract.return_value = {"success": False, "error": "timeout (20s)", "dfs": [], "markdown": ""}
             fake_rest = MagicMock()
 
-            with patch.object(ocr_client, "MinerUCLIClient", return_value=fake_cli), \
+            with patch.object(ocr_client, "is_mineru_cli_available", return_value=True), \
+                 patch.object(ocr_client, "MinerUCLIClient", return_value=fake_cli), \
                  patch.object(ocr_client, "MinerUClient", return_value=fake_rest):
                 res_struct = ocr_client.call_mineru_structured_api(
                     pdf_path, config={"MINERU_API_KEY": "tok", "MINERU_USE_CLI": "auto"}, timeout=20
@@ -330,7 +331,8 @@ class TestMacosParityFixes(unittest.TestCase):
             fake_rest.submit_task.return_value = "tid-1"
             fake_rest.poll_task.return_value = {"success": True, "data": {}}
             fake_rest.parse_mineru_structured_result.return_value = []
-            with patch.object(ocr_client, "MinerUCLIClient", return_value=fake_cli), \
+            with patch.object(ocr_client, "is_mineru_cli_available", return_value=True), \
+                 patch.object(ocr_client, "MinerUCLIClient", return_value=fake_cli), \
                  patch.object(ocr_client, "MinerUClient", return_value=fake_rest):
                 ocr_client.call_mineru_structured_api(
                     pdf_path, config={"MINERU_API_KEY": "tok", "MINERU_USE_CLI": "auto"}, timeout=15

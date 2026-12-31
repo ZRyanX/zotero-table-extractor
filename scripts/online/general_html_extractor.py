@@ -1247,6 +1247,18 @@ def _ensure_chrome_debug_running():
             if os.path.exists(p):
                 chrome_path = p
                 break
+    else:
+        import shutil
+        for _name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+            _found = shutil.which(_name)
+            if _found:
+                chrome_path = _found
+                break
+        if not chrome_path:
+            for p in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/snap/bin/chromium"):
+                if os.path.exists(p):
+                    chrome_path = p
+                    break
 
     if not chrome_path:
         print("[通用自动化] 未能自动识别到 Google Chrome 浏览器的可执行文件路径。")

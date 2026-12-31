@@ -409,7 +409,13 @@ class TestOnlineLabelSetCompleteness(unittest.TestCase):
             enable_llm = False
 
         args = DummyArgs()
-        real_pdf = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "scratch", "test_bbox.pdf"))
+        # A real local file is required: without one the completeness check
+        # treats any online result as complete and never supplements.
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as _tf:
+            _tf.write(b"%PDF-1.4 dummy")
+            real_pdf = _tf.name
+        self.addCleanup(lambda: os.path.exists(real_pdf) and os.unlink(real_pdf))
 
         with patch.object(extract_zotero_table, 'extract_tables_from_pdf', return_value=([{'df': df2, 'page_idx': 1}], ["Extracted Table 2"])) as mock_pdf_extract:
             success = process_single_pdf(real_pdf, args)

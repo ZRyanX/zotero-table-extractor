@@ -43,21 +43,10 @@ jobs:
       - name: Collect tests (catches import/annotation breakage)
         run: python -m pytest tests --collect-only -q
       - name: Run tests
-        # 11 known environment-bound failures are deselected explicitly,
-        # not silently: 3 need docling/huggingface_hub, 4 mock a MinerU
-        # CLI that is not installed here, 1 needs a local Chrome, 1 is a
-        # TEDS timing threshold, 1 expects patchright, 1 online-label
-        # mock expectation. Remove entries as each is fixed.
+        # 1 known environment-bound failure is deselected explicitly, not
+        # silently: a TEDS timing threshold (0.3s) that slower runners miss.
+        # Tests needing optional docling/huggingface_hub skip themselves
+        # when those packages are absent. Remove the entry when fixed.
         run: |
           python -m pytest tests -q \
-            --deselect tests/test_antimony_audit_fixes.py::TestRC2LockAndEphemeralCDP::test_owned_debug_chrome_uses_ephemeral_port_and_temp_profile \
-            --deselect tests/test_audit_oct15_fixes.py::TestAuditOct15Fixes::test_issue6_docling_ocr_on_mixed_text_and_image_pages \
-            --deselect tests/test_audit_oct19_fixes.py::TestAuditOct19Fixes::test_call_mineru_api_cancelled_does_not_submit_rest \
-            --deselect tests/test_audit_oct19_fixes.py::TestAuditOct19Fixes::test_call_mineru_structured_api_cancelled_does_not_submit_rest \
-            --deselect tests/test_audit_remediation_regressions.py::TestAuditRemediationRegressions::test_docling_hf_offline_guard_when_cached_and_restores_state \
-            --deselect tests/test_audit_remediation_regressions.py::TestAuditRemediationRegressions::test_mineru_subset_page_ranges_remap_and_step2_dedup \
-            --deselect tests/test_boost_enhancements.py::TestDoclingOfflineFallback::test_extract_via_docling_mock \
-            --deselect tests/test_boost_v2_enhancements.py::TestOlmOCR2BoundaryAndFootnoteHeuristics::test_teds_wide_and_tall_table_performance \
-            --deselect tests/test_macos_parity_fixes.py::TestMacosParityFixes::test_round4_mineru_cli_timeout_and_budget_deduction \
-            --deselect tests/test_omission_prevention_remediation.py::TestOnlineLabelSetCompleteness::test_online_missing_label_triggers_pdf_supplement \
-            --deselect tests/test_scansci_online_optimizations.py::TestP1BrowserStealthAndLifecycle::test_resolve_sync_playwright_prefers_patchright_for_self_launch_and_respects_monkeypatch
+            --deselect tests/test_boost_v2_enhancements.py::TestOlmOCR2BoundaryAndFootnoteHeuristics::test_teds_wide_and_tall_table_performance

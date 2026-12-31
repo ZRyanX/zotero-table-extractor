@@ -194,6 +194,7 @@ class TestRC2LockAndEphemeralCDP(unittest.TestCase):
             with patch("online.cdp_detector.find_active_cdp_endpoint", return_value=None), \
                  patch("online.cdp_detector.check_cdp_endpoint_alive", side_effect=lambda port, timeout=0.5: {"port": port, "cdp_url": f"http://127.0.0.1:{port}"}), \
                  patch("os.path.exists", return_value=True), \
+                 patch("shutil.which", return_value="/usr/bin/google-chrome"), \
                  patch("subprocess.Popen", side_effect=_fake_popen):
                 ok = general_html_extractor._ensure_chrome_debug_running()
                 self.assertTrue(ok)

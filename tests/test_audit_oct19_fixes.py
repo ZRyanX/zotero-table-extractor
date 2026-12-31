@@ -197,8 +197,9 @@ class TestAuditOct19Fixes(unittest.TestCase):
     # 4. 取消 CLI 后直接退出，绝不重新提交 REST 任务
     # =========================================================================
     @patch.object(oc.MinerUCLIClient, "extract", return_value={"success": False, "error": "cancelled", "dfs": []})
+    @patch.object(oc, "is_mineru_cli_available", return_value=True)
     @patch.object(oc.MinerUClient, "submit_task")
-    def test_call_mineru_api_cancelled_does_not_submit_rest(self, mock_submit, mock_cli):
+    def test_call_mineru_api_cancelled_does_not_submit_rest(self, mock_submit, mock_cli, mock_avail):
         """在取消状态下，call_mineru_api 必须直接退出，严禁向 REST API 重新发起任务提交。"""
         cancel_event = MagicMock()
         cancel_event.is_set.return_value = True
@@ -209,8 +210,9 @@ class TestAuditOct19Fixes(unittest.TestCase):
         mock_submit.assert_not_called()
 
     @patch.object(oc.MinerUCLIClient, "extract", return_value={"success": False, "error": "cancelled", "dfs": []})
+    @patch.object(oc, "is_mineru_cli_available", return_value=True)
     @patch.object(oc.MinerUClient, "submit_task")
-    def test_call_mineru_structured_api_cancelled_does_not_submit_rest(self, mock_submit, mock_cli):
+    def test_call_mineru_structured_api_cancelled_does_not_submit_rest(self, mock_submit, mock_cli, mock_avail):
         """在取消状态下，call_mineru_structured_api 必须直接退出，严禁向 REST API 重新发起任务提交。"""
         cancel_event = MagicMock()
         cancel_event.is_set.return_value = True

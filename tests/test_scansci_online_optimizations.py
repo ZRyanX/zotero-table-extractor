@@ -289,8 +289,15 @@ class TestP1BrowserStealthAndLifecycle(unittest.TestCase):
         self.assertIs(fn2, default_pw)
         self.assertEqual(eng2, "playwright")
 
-        # Self-launched (prefer_patchright=True) uses patchright when installed
-        with patch.dict(os.environ, {"ZTE_DISABLE_PATCHRIGHT": "0"}):
+        # Self-launched (prefer_patchright=True) uses patchright when installed;
+        # inject a fake module so this runs without patchright installed.
+        import types as _types
+        _fake_pr = _types.ModuleType("patchright")
+        _fake_pr_sync = _types.ModuleType("patchright.sync_api")
+        _fake_pr_sync.sync_playwright = object()
+        _fake_pr.sync_api = _fake_pr_sync
+        with patch.dict(os.environ, {"ZTE_DISABLE_PATCHRIGHT": "0"}), \
+             patch.dict(sys.modules, {"patchright": _fake_pr, "patchright.sync_api": _fake_pr_sync}):
             fn3, eng3 = playwright_utils.resolve_sync_playwright(
                 module_sync_pw=default_pw,
                 default_playwright_sync=default_pw,
